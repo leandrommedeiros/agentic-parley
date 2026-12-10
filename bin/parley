@@ -1,0 +1,1229 @@
+#!/usr/bin/env python3
+"""parley: a file-based message bus that lets several Claude Code sessions negotiate, with a human in charge.
+
+Usage:
+  parley init DIR [--project NAME] [--pack NAME] [--git]     create a workspace (one per negotiation topic)
+  parley <ME> <command> [args]                               everything else; ME is a role id from parley.json
+  parley help
+
+The workspace root is $PARLEY_ROOT, else the folder of the script's parent if it holds parley.json, else the
+nearest parent of the current folder that does. `parley init` writes <workspace>/bin/parley, a two-line wrapper
+that pins PARLEY_ROOT, so each workspace has one absolute path and one permission rule.
+
+Storage (all under the workspace):
+  bus/messages.jsonl   append-only log, one JSON object per message
+  bus/cursors/<ME>     last message id <ME> has read
+  bus/phases.json      phase completion per participant
+  output/<ME>/*.md     natural-language deliverables (written with `doc put`)
+  LEDGER.md            regenerated after every write: the state of every thread
+Standard library only.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parent.parent  # the parley repository (scaffold/, packs/)
+VERSION = "0.1.0"
+
+VERBS = {
+    "Q": "question (opens or continues a thread)",
+    "A": "answer to a Q",
+    "REQ": "change request / proposal (opens a thread)",
+    "ACC": "accept the current terms -> agreed",
+    "REJ": "reject the current terms; body needs an R:<code>",
+    "ADJ": "counter-proposal; replaces the current terms",
+    "ACK": "accept a rejection (-> declined) or just acknowledge",
+    "WD": "withdraw your own request",
+    "DSP": "escalate to the human; body needs both positions and an R:<code>",
+    "RUL": "human ruling (H only) -> ruled",
+    "INF": "information / finding; no reply needed (may open a thread)",
+    "PING": "nudge the party who holds the ball",
+}
+OPENERS = {"Q", "REQ", "INF"}
+CLOSED = {"agreed", "declined", "withdrawn", "ruled", "answered", "info"}
+
+DEFAULT_PHASES = [
+    {"id": "P0", "name": "orient", "exit": ["inf"]},
+    {"id": "P1", "name": "negotiate", "exit": ["no_ball"]},
+    {"id": "P2", "name": "freeze", "exit": ["no_ball"]},
+    {"id": "P3", "name": "write", "exit": ["docs"], "docs": ["agreements", "plan", "disputes"]},
+    {"id": "P4", "name": "cross-review", "exit": ["review"]},
+    {"id": "P5", "name": "human", "exit": []},
+]
+DEFAULT_DOC_KINDS = ["agreements", "plan", "disputes", "review", "implementation-plan", "handover"]
+DEFAULT_READ_ONLY_DENY = [
+    "Edit", "Write", "NotebookEdit",
+    "Bash(git commit:*)", "Bash(git push:*)", "Bash(git reset:*)", "Bash(git checkout:*)", "Bash(git switch:*)",
+    "Bash(git stash:*)", "Bash(git rebase:*)", "Bash(git merge:*)", "Bash(git clean:*)",
+]
+KINDS = ("negotiator", "witness", "implementer", "reviewer", "observer")
+
+# paths, set by setup()
+ROOT = BUS = MSGS = LOCKF = CURS = PHASES = OUT = LEDGER = GLOSS = CFG = SESS = PROTO = CONTEXT = None
+
+
+def find_root():
+    env = os.environ.get("PARLEY_ROOT")
+    if env:
+        return Path(env).resolve()
+    cur = Path.cwd().resolve()
+    for d in [cur, *cur.parents]:
+        if (d / "parley.json").exists():
+            return d
+    die("no workspace: set PARLEY_ROOT, run from inside one, or create one with `parley init DIR`")
+
+
+def setup(root):
+    global ROOT, BUS, MSGS, LOCKF, CURS, PHASES, OUT, LEDGER, GLOSS, CFG, SESS, PROTO, CONTEXT
+    ROOT = root
+    BUS = ROOT / "bus"
+    MSGS = BUS / "messages.jsonl"
+    LOCKF = BUS / ".lock"
+    CURS = BUS / "cursors"
+    PHASES = BUS / "phases.json"
+    OUT = ROOT / "output"
+    LEDGER = ROOT / "LEDGER.md"
+    GLOSS = ROOT / "GLOSSARY.md"
+    CFG = ROOT / "parley.json"
+    SESS = ROOT / "sessions"
+    PROTO = ROOT / "PROTOCOL.md"
+    CONTEXT = ROOT / "CONTEXT.md"
+
+
+# ---------------------------------------------------------------- helpers
+def die(msg, code=1):
+    print(f"parley: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def cfg():
+    if not CFG.exists():
+        die(f"missing {CFG}")
+    return json.loads(CFG.read_text())
+
+
+def parts():
+    return cfg()["participants"]
+
+
+def negotiators():
+    return [p for p, d in parts().items() if d.get("negotiates", d.get("kind") == "negotiator")]
+
+
+def phase_defs():
+    return cfg().get("phases") or DEFAULT_PHASES
+
+
+def phase_names():
+    return {p["id"]: p.get("name", "") for p in phase_defs()}
+
+
+def doc_kinds():
+    return cfg().get("doc_kinds") or DEFAULT_DOC_KINDS
+
+
+def rid(x):
+    """Normalise a role id: case-insensitive match on participants, plus the aliases in parley.json."""
+    x = (x or "").strip()
+    if x == "*":
+        return x
+    for k in parts():
+        if k.lower() == x.lower():
+            return k
+    for old, new in cfg().get("aliases", {}).items():
+        if old.lower() == x.lower():
+            return new
+    return x
+
+
+def limits():
+    return {"body_soft": 700, "body_hard": 1600, "max_adj": 3, **cfg().get("limits", {})}
+
+
+def now():
+    return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def short_ts(ts):
+    return ts[5:16].replace("T", " ")
+
+
+def ensure():
+    BUS.mkdir(exist_ok=True)
+    CURS.mkdir(exist_ok=True)
+    OUT.mkdir(exist_ok=True)
+    MSGS.touch(exist_ok=True)
+    LOCKF.touch(exist_ok=True)
+
+
+@contextmanager
+def locked():
+    ensure()
+    with open(LOCKF, "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def load():
+    ensure()
+    out = []
+    with open(MSGS) as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                out.append(json.loads(line))
+    return out
+
+
+def cursor(me):
+    p = CURS / me
+    return int(p.read_text().strip() or 0) if p.exists() else 0
+
+
+def set_cursor(me, n):
+    (CURS / me).write_text(str(n))
+
+
+def touch_seen(me):
+    ensure()
+    (CURS / f"{me}.seen").write_text(now())
+
+
+def current_round():
+    f = BUS / "round"
+    return int(f.read_text().strip()) if f.exists() else 1
+
+
+def round_started():
+    f = BUS / "round.started"
+    return float(f.read_text().strip()) if f.exists() else 0.0
+
+
+def fresh(path):
+    """True when a deliverable exists and was written during the current round."""
+    return path.exists() and path.stat().st_mtime >= round_started()
+
+
+def phases():
+    return json.loads(PHASES.read_text()) if PHASES.exists() else {}
+
+
+def for_me(m, me):
+    return m["from"] != me and (m["to"] == me or m["to"] == "*" or (me == "H" and m["v"] == "DSP"))
+
+
+def tnum(t):
+    return int(t["id"][1:])
+
+
+# ---------------------------------------------------------------- threads
+def threads(msgs):
+    """Fold the log into per-thread state."""
+    th = {}
+    for m in msgs:
+        t = m["th"]
+        v = m["v"]
+        if t not in th:
+            th[t] = {
+                "id": t, "opener": m["from"], "peer": m["to"], "title": m["body"].splitlines()[0][:90],
+                "kind": v, "state": None, "ball": None, "adj": 0, "terms": None, "terms_by": None,
+                "terms_id": None, "ruling": None, "msgs": [], "last": m["ts"],
+            }
+        s = th[t]
+        s["msgs"].append(m["id"])
+        s["last"] = m["ts"]
+        if v == "REQ":
+            s.update(state="open", ball=m["to"], terms=m["body"], terms_by=m["from"], terms_id=m["id"])
+        elif v == "Q":
+            # a clarifying Q inside a negotiation thread does not move the ball
+            if s["state"] in (None, "asked", "answered", "info"):
+                s.update(state="asked", ball=m["to"])
+        elif v == "A":
+            if s["state"] == "asked":
+                s.update(state="answered", ball=None)
+        elif v == "ACC":
+            s.update(state="agreed", ball=None)
+        elif v == "REJ":
+            s.update(state="rejected", ball=m["to"])
+        elif v == "ADJ":
+            s["adj"] += 1
+            s.update(state="countered", ball=m["to"], terms=m["body"], terms_by=m["from"], terms_id=m["id"])
+        elif v == "ACK":
+            if s["state"] == "rejected":
+                s.update(state="declined", ball=None)
+        elif v == "WD":
+            s.update(state="withdrawn", ball=None)
+        elif v == "DSP":
+            s.update(state="disputed", ball="H")
+        elif v == "RUL":
+            s.update(state="ruled", ball=None, ruling=m["body"])
+        elif v == "INF":
+            if s["state"] is None:
+                s["state"] = "info"
+    return th
+
+
+def other(t, me):
+    if me == t["opener"]:
+        return t["peer"]
+    if me == t["peer"]:
+        return t["opener"]
+    return t["opener"]
+
+
+def frozen():
+    after = cfg().get("freeze_after", "P1")
+    negs = negotiators()
+    return bool(after and negs and all(p in phases().get(after, {}) for p in negs))
+
+
+def validate(me, v, t, body, force):
+    """Return an error string, or None when the move is legal."""
+    lim = limits()
+    if v not in VERBS:
+        return f"unknown verb {v}; one of {', '.join(VERBS)}"
+    if v == "RUL" and me != "H":
+        return "only H may RUL"
+    if v in ("REJ", "DSP") and not re.search(r"\bR:[A-Z]+", body):
+        return f"{v} needs a reason code, e.g. R:NOEV (see GLOSSARY.md)"
+    if len(body) > lim["body_hard"] and not force:
+        return f"body is {len(body)} chars (hard limit {lim['body_hard']}); split it or compress, or --force"
+    if t is None:
+        if v not in OPENERS:
+            return f"{v} needs -t <thread>; only {'/'.join(sorted(OPENERS))} open a thread"
+        if v == "REQ" and not force and frozen():
+            return (f"freeze: all negotiators closed {cfg().get('freeze_after', 'P1')}, new REQs are refused; "
+                    "use --force only if H allowed it")
+        return None
+    if force:
+        return None
+    st = t["state"]
+    if v in ("ACC", "REJ", "ADJ"):
+        if st not in ("open", "countered"):
+            return f"{t['id']} is {st}; {v} only applies to open/countered threads"
+        if me != t["ball"]:
+            return f"ball is with {t['ball']}, not {me}"
+        if v == "ADJ" and t["adj"] >= lim["max_adj"]:
+            return f"{t['id']} already had {t['adj']} ADJ rounds (max {lim['max_adj']}); ACC, REJ or DSP"
+    if v == "A" and st == "answered":
+        return f"{t['id']} is already answered"
+    if v == "ACK" and st == "rejected" and me != t["ball"]:
+        return f"ball is with {t['ball']}"
+    if v == "WD" and me != t["terms_by"] and me != t["opener"]:
+        return "only the proposer may withdraw"
+    if v == "DSP" and st in CLOSED:
+        return f"{t['id']} is {st}; nothing to dispute"
+    if v == "REQ":
+        return "REQ always opens a new thread (no -t); link the old one with see:Tn"
+    return None
+
+
+# ---------------------------------------------------------------- render
+def fmt(m, full=True):
+    head = f"#{m['id']} {m['th']} {m['from']}>{m['to']} {m['v']} {short_ts(m['ts'])}"
+    if m.get("re"):
+        head += f" re#{m['re']}"
+    if not full:
+        return f"{head} | {m['body'].splitlines()[0][:80]}"
+    body = "\n".join("  " + ln for ln in m["body"].splitlines())
+    return f"{head}\n{body}"
+
+
+def fmt_thread_row(t):
+    ball = f" ball={t['ball']}" if t["ball"] else ""
+    adj = f" adj={t['adj']}" if t["adj"] else ""
+    return f"{t['id']:<5}{t['state']:<10}{t['opener']}>{t['peer']}{ball}{adj}  {t['title']}"
+
+
+def phase_line(ph):
+    return ", ".join(f"{k}:{'+'.join(sorted(v))}" for k, v in sorted(ph.items()))
+
+
+def write_ledger(msgs=None):
+    msgs = load() if msgs is None else msgs
+    th = threads(msgs)
+    byid = {m["id"]: m for m in msgs}
+    order = ["disputed", "open", "countered", "rejected", "asked", "agreed", "ruled", "declined",
+             "withdrawn", "answered", "info"]
+    title = {
+        "disputed": "Disputed (waiting for H)", "open": "Open requests", "countered": "Countered",
+        "rejected": "Rejected, waiting for requester", "asked": "Open questions", "agreed": "Agreed",
+        "ruled": "Ruled by H", "declined": "Declined (rejection accepted)", "withdrawn": "Withdrawn",
+        "answered": "Answered questions", "info": "Info",
+    }
+    lines = [
+        "# LEDGER",
+        "",
+        f"Round {current_round()}. Generated by `parley` at {now()} from {len(msgs)} messages. Do not edit by hand.",
+        "Codes are explained in GLOSSARY.md. `terms` is the latest REQ/ADJ body.",
+        "",
+    ]
+    ph = phases()
+    if ph:
+        lines += [f"## Phases (round {current_round()})", ""]
+        for p, d in sorted(ph.items()):
+            lines.append(f"- {p}: " + ", ".join(f"{k} done {short_ts(v)}" for k, v in sorted(d.items())))
+        lines.append("")
+    for st in order:
+        group = [t for t in th.values() if t["state"] == st]
+        if not group:
+            continue
+        lines += [f"## {title[st]} ({len(group)})", ""]
+        for t in sorted(group, key=tnum):
+            lines.append(f"### {t['id']} {t['opener']}>{t['peer']} {t['kind']} - {t['title']}")
+            meta = f"state={t['state']}"
+            if t["ball"]:
+                meta += f" ball={t['ball']}"
+            if t["adj"]:
+                meta += f" adj={t['adj']}"
+            meta += f" msgs={','.join('#' + str(i) for i in t['msgs'])}"
+            lines.append(f"`{meta}`")
+            lines.append("")
+            if st in ("agreed", "ruled", "declined", "withdrawn", "disputed", "open", "countered", "rejected") and t["terms"]:
+                lines.append(f"terms ({t['terms_by']} #{t['terms_id']}):")
+                lines.append("```")
+                lines.append(t["terms"])
+                lines.append("```")
+            if st == "ruled":
+                lines += ["ruling:", "```", t["ruling"], "```"]
+            if st in ("rejected", "declined", "disputed"):
+                last = byid[t["msgs"][-1]]
+                lines += [f"last ({last['from']} {last['v']} #{last['id']}):", "```", last["body"], "```"]
+            if st in ("answered", "asked", "info"):
+                for i in t["msgs"]:
+                    m = byid[i]
+                    lines.append(f"- #{i} {m['from']} {m['v']}: {m['body'].replace(chr(10), ' / ')[:300]}")
+            lines.append("")
+    LEDGER.write_text("\n".join(lines))
+
+
+# ---------------------------------------------------------------- bus commands
+def cmd_post(me, a):
+    body = sys.stdin.read() if a.body in (None, "-") else a.body
+    body = body.strip()
+    if not body:
+        die("empty body")
+    v = a.verb.upper()
+    if parts()[me].get("silent") and not a.force:
+        die(f"{me} is a silent participant: it reads the bus but never posts")
+    with locked():
+        msgs = load()
+        th = threads(msgs)
+        t = None
+        if a.thread:
+            tid = a.thread.upper()
+            if not tid.startswith("T"):
+                tid = "T" + tid
+            if tid not in th:
+                die(f"no thread {tid}")
+            t = th[tid]
+        err = validate(me, v, t, body, a.force)
+        if err:
+            die(err)
+        if t is None:
+            tid = f"T{len(th) + 1}"
+            to = rid(a.to)
+            if not to:
+                die(f"a new thread needs --to <{'|'.join(parts())}|*>")
+        else:
+            tid = t["id"]
+            to = rid(a.to or ("H" if v == "DSP" else "*" if v == "RUL" else other(t, me)))
+        if to != "*" and to not in parts():
+            die(f"unknown recipient {to}")
+        if to == me:
+            die("cannot send to yourself")
+        mid = (msgs[-1]["id"] + 1) if msgs else 1
+        m = {"id": mid, "ts": now(), "th": tid, "from": me, "to": to, "v": v, "body": body}
+        if a.re:
+            m["re"] = a.re
+        with open(MSGS, "a") as fh:
+            fh.write(json.dumps(m, ensure_ascii=False) + "\n")
+        msgs.append(m)
+        write_ledger(msgs)
+    touch_seen(me)
+    warn = ""
+    if len(body) > limits()["body_soft"]:
+        warn = f"  (warning: {len(body)} chars > soft limit {limits()['body_soft']}; compress next time)"
+    st = threads(msgs)[tid]
+    print(f"posted #{mid} {tid} {me}>{to} {v} -> {st['state']}" + (f" ball={st['ball']}" if st["ball"] else "") + warn)
+
+
+def turn_summary(me, msgs):
+    th = threads(msgs)
+    mine = [t for t in th.values() if t["ball"] == me]
+    if mine:
+        return "your turn: " + ", ".join(f"{t['id']}({t['state']})" for t in sorted(mine, key=tnum))
+    return "your turn: nothing"
+
+
+def cmd_inbox(me, a):
+    msgs = load()
+    c = cursor(me)
+    new = [m for m in msgs if m["id"] > c and for_me(m, me)]
+    for m in new:
+        print(fmt(m, not a.short))
+    if not new:
+        print("inbox: empty")
+    if msgs and not a.peek:
+        set_cursor(me, msgs[-1]["id"])
+    touch_seen(me)
+    print(turn_summary(me, msgs))
+
+
+def cmd_wait(me, a):
+    deadline = time.time() + a.timeout
+    touch_seen(me)
+    ph0 = phases()
+    negs = negotiators()
+    names = phase_names()
+    while True:
+        if a.until:
+            done = phases().get(a.until.upper(), {})
+            if negs and all(x in done for x in negs):
+                print(f"phase {a.until.upper()} is closed by all negotiators ({', '.join(negs)})")
+                print(turn_summary(me, load()))
+                return
+        ph = phases()
+        if ph != ph0:
+            for k, v in sorted(ph.items()):
+                for who in sorted(set(v) - set(ph0.get(k, {}))):
+                    print(f"phase: {who} closed {k} ({names.get(k, '')})")
+            print(turn_summary(me, load()))
+            print("phases closed: " + phase_line(ph))
+            return
+        msgs = load()
+        c = cursor(me)
+        new = [m for m in msgs if m["id"] > c and (for_me(m, me) or (a.any and m["from"] != me))]
+        if new:
+            for m in new:
+                print(fmt(m))
+            set_cursor(me, msgs[-1]["id"])
+            touch_seen(me)
+            print(turn_summary(me, msgs))
+            return
+        if time.time() >= deadline:
+            print(f"wait: no new message for {me} in {a.timeout}s")
+            print(turn_summary(me, msgs))
+            sys.exit(2)
+        time.sleep(a.interval)
+
+
+def cmd_threads(me, a):
+    th = threads(load())
+    rows = sorted(th.values(), key=tnum)
+    if a.mine:
+        rows = [t for t in rows if t["ball"] == me]
+    elif a.open:
+        rows = [t for t in rows if t["state"] not in CLOSED]
+    elif not a.all:
+        rows = [t for t in rows if me in (t["opener"], t["peer"], t["ball"]) or t["peer"] == "*"]
+    if a.state:
+        rows = [t for t in rows if t["state"] == a.state]
+    for t in rows:
+        print(fmt_thread_row(t))
+    if not rows:
+        print("(no threads)")
+
+
+def cmd_thread(me, a):
+    msgs = load()
+    tid = a.id.upper() if a.id.upper().startswith("T") else "T" + a.id
+    sel = [m for m in msgs if m["th"] == tid]
+    if not sel:
+        die(f"no thread {tid}")
+    t = threads(msgs)[tid]
+    print(fmt_thread_row(t))
+    for m in sel:
+        print(fmt(m))
+
+
+def cmd_log(me, a):
+    seen = a.since
+    while True:
+        msgs = load()
+        for m in msgs:
+            if m["id"] > seen:
+                print(fmt(m, not a.short), flush=True)
+                seen = m["id"]
+        if not a.follow:
+            break
+        time.sleep(2)
+
+
+def cmd_status(me, a):
+    msgs = load()
+    th = threads(msgs)
+    ph = phases()
+    print(f"workspace: {ROOT}   round: {current_round()}")
+    print(f"messages: {len(msgs)}  threads: {len(th)}")
+    w = max(len(d.get("name", "")) for d in parts().values()) + 2
+    iw = max(len(p) for p in parts()) + 2
+    print(f"{'who':<{iw}}{'kind':<13}{'name':<{w}}{'unread':>7}{'ball':>6}  {'last seen':<17}phases done")
+    for p, d in parts().items():
+        c = cursor(p)
+        unread = sum(1 for m in msgs if m["id"] > c and for_me(m, p))
+        ball = sum(1 for t in th.values() if t["ball"] == p)
+        sp = CURS / f"{p}.seen"
+        seen = short_ts(sp.read_text()) if sp.exists() else "-"
+        done = ",".join(k for k, v in sorted(ph.items()) if p in v) or "-"
+        print(f"{p:<{iw}}{d.get('kind', ''):<13}{d.get('name', ''):<{w}}{unread:>7}{ball:>6}  {seen:<17}{done}")
+    counts = {}
+    for t in th.values():
+        counts[t["state"]] = counts.get(t["state"], 0) + 1
+    print("thread states: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "-"))
+    if frozen():
+        print(f"FROZEN: all negotiators closed {cfg().get('freeze_after', 'P1')}; new REQs are refused")
+
+
+def posted_inf_this_round(me):
+    start = datetime.fromtimestamp(round_started()).strftime("%Y-%m-%dT%H:%M:%S")
+    return any(m["from"] == me and m["v"] == "INF" and m["ts"] >= start for m in load())
+
+
+def cmd_phase(me, a):
+    p = a.phase.upper()
+    defs = {d["id"]: d for d in phase_defs()}
+    if p not in defs:
+        die(f"phase is one of {', '.join(defs)}")
+    d = defs[p]
+    th = threads(load())
+    mine = [t["id"] for t in th.values() if t["ball"] == me]
+    is_neg = me in negotiators()
+    if not a.force:
+        for rule in d.get("exit", []):
+            if rule == "no_ball" and mine:
+                die(f"you still hold the ball on {', '.join(mine)}; resolve them (or DSP) before closing {p}")
+            if rule == "inf" and not posted_inf_this_round(me) and parts()[me].get("kind") != "observer":
+                die(f"post one INF first (the {d.get('name', p)} phase ends with your inventory)")
+            if rule == "docs" and is_neg:
+                missing = [k for k in d.get("docs", []) if not fresh(OUT / me / f"{k}.md")]
+                if missing:
+                    die(f"write these (this round) first with `doc put`: {', '.join(missing)}")
+            if rule == "review" and is_neg:
+                peer = cfg().get("review_pairs", {}).get(me)
+                if peer and not fresh(OUT / me / f"review-of-{peer}.md"):
+                    die(f"write your review of {peer} first: `parley {me} doc put review`")
+    with locked():
+        ph = phases()
+        ph.setdefault(p, {})[me] = now()
+        PHASES.write_text(json.dumps(ph, indent=1))
+        write_ledger()
+    print(f"{me} closed {p} ({d.get('name', '')})")
+    negs = negotiators()
+    if negs and all(x in ph.get(p, {}) for x in negs):
+        print(f"all negotiators ({', '.join(negs)}) have closed {p}")
+    elif negs:
+        print("waiting on: " + ", ".join(x for x in negs if x not in ph.get(p, {})))
+
+
+def review_name(who):
+    peer = cfg().get("review_pairs", {}).get(who)
+    return f"review-of-{peer}.md" if peer else None
+
+
+def cmd_doc(me, a):
+    kind = a.kind
+    if kind not in doc_kinds():
+        die(f"kind is one of {', '.join(doc_kinds())}")
+    if a.action == "put":
+        text = sys.stdin.read()
+        if not text.strip():
+            die("empty document on stdin")
+        if kind == "review":
+            name = review_name(me)
+            if not name:
+                die(f"{me} has no review pair in parley.json (review_pairs)")
+        else:
+            name = f"{kind}.md"
+        d = OUT / me
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / name
+        with locked():
+            if p.exists():
+                hist = d / ".history"
+                hist.mkdir(exist_ok=True)
+                shutil.copy(p, hist / f"{p.stem}.{datetime.now().strftime('%Y%m%d-%H%M%S')}.md")
+            p.write_text(text)
+        print(f"wrote {p} ({len(text)} chars)")
+    else:
+        who = rid(a.who or me)
+        name = review_name(who) if kind == "review" else f"{kind}.md"
+        if not name:
+            die(f"{who} has no review pair")
+        p = OUT / who / name
+        if not p.exists():
+            die(f"{p} does not exist yet")
+        print(p.read_text())
+
+
+def cmd_code(me, a):
+    text = GLOSS.read_text()
+    if a.action == "list":
+        m = re.search(r"<!-- EMERGENT:BEGIN -->(.*?)<!-- EMERGENT:END -->", text, re.S)
+        print(m.group(1).strip() if m else "(no emergent section)")
+        return
+    code = (a.code or "").strip()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9:+\-_.]{0,23}", code):
+        die("code must be 1-24 chars: letters, digits, : + - _ .")
+    if not a.meaning:
+        die("give a meaning")
+    with locked():
+        text = GLOSS.read_text()
+        if re.search(rf"\|\s*`{re.escape(code)}`\s*\|", text):
+            die(f"`{code}` already exists in GLOSSARY.md; reuse it or pick another")
+        row = f"| `{code}` | {a.meaning.strip()} | {me} | {now()[:10]} |\n"
+        text = text.replace("<!-- EMERGENT:END -->", row + "<!-- EMERGENT:END -->")
+        GLOSS.write_text(text)
+    print(f"added `{code}` to GLOSSARY.md")
+
+
+def cmd_brief(me, a):
+    p = SESS / f"{me}.md"
+    if p.exists():
+        print(p.read_text())
+    if CONTEXT.exists():
+        print(CONTEXT.read_text())
+    text = PROTO.read_text() if PROTO.exists() else ""
+    m = re.search(r"<!-- CHEATSHEET:BEGIN -->(.*?)<!-- CHEATSHEET:END -->", text, re.S)
+    if m:
+        print(m.group(1).strip().replace("<ME>", me))
+    msgs = load()
+    print()
+    print(turn_summary(me, msgs))
+    print(f"round: {current_round()}")
+    print("phases closed this round: " + (phase_line(phases()) or "none"))
+
+
+def cmd_glossary(me, a):
+    text = GLOSS.read_text()
+    if not a.section:
+        print(text)
+        return
+    secs = re.split(r"(?m)^(?=## )", text)
+    hit = [s for s in secs if s.startswith("## ") and a.section.lower() in s.splitlines()[0].lower()]
+    if not hit:
+        die("no such section; sections: " + "; ".join(s.splitlines()[0][3:] for s in secs if s.startswith("## ")))
+    print("\n".join(h.strip() for h in hit))
+
+
+def cmd_template(me, a):
+    p = ROOT / "templates" / f"{a.kind}.md"
+    if not p.exists():
+        die(f"no template {a.kind}; one of {', '.join(doc_kinds())}")
+    print(p.read_text())
+
+
+# ---------------------------------------------------------------- shared tools (e.g. a credential refresh)
+TOKENISH = re.compile(r"[A-Za-z0-9._~+/=-]{40,}")
+
+
+def redact(text, env_names):
+    for n in env_names:
+        tok = os.environ.get(n)
+        if tok:
+            text = text.replace(tok, "[REDACTED]")
+    return TOKENISH.sub("[REDACTED]", text)
+
+
+def cmd_tool(me, a):
+    """Run a configured shared command once for everyone (queued, cooled down, output redacted)."""
+    tools = cfg().get("tools", {})
+    if not a.name:
+        for n, d in tools.items():
+            print(f"  {n:<16}{d.get('help', ' '.join(d.get('cmd', [])))}")
+        if not tools:
+            print("(no tools configured; see `tools` in parley.json)")
+        return
+    spec = tools.get(a.name)
+    if not spec:
+        die(f"no tool {a.name}; one of {', '.join(tools) or '(none)'}")
+    cmd = list(spec["cmd"])
+    if not Path(cmd[0]).exists():
+        die(f"tool {a.name}: {cmd[0]} does not exist")
+    state_f = BUS / f"tool-{a.name}.json"
+    ensure()
+    fresh_s, timeout = spec.get("fresh_secs", 600), spec.get("timeout", 300)
+    with open(BUS / f".tool-{a.name}.lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)  # other sessions queue here instead of racing
+        st = json.loads(state_f.read_text()) if state_f.exists() else {}
+        if st.get("ok") and not a.force:
+            age = time.time() - st.get("epoch", 0)
+            if age < fresh_s:
+                print(f"{a.name}: ran {int(age)}s ago by {st.get('by')}; not running again.")
+                if spec.get("after"):
+                    print(spec["after"])
+                return
+        print(f"{a.name}: running. {spec.get('ask_user', '')}".rstrip(), flush=True)
+        if a.force and spec.get("force_arg"):
+            cmd.append(spec["force_arg"])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+            ok, out = r.returncode == 0, (r.stdout or "") + (r.stderr or "")
+        except subprocess.TimeoutExpired:
+            ok, out = False, f"timed out after {timeout}s"
+        state_f.write_text(json.dumps({"ok": ok, "by": me, "at": now(), "epoch": time.time()}))
+    if ok:
+        print(f"{a.name}: done.")
+        if spec.get("after"):
+            print(spec["after"])
+        return
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", redact(out, spec.get("redact_env", [])))
+    print(f"{a.name}: FAILED. Last lines (secrets redacted):")
+    print("\n".join(clean.strip().splitlines()[-15:]))
+    print("Tell the user; do not retry in a loop.")
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------- human / facilitator commands
+def cmd_compile(me, a):
+    msgs = load()
+    write_ledger(msgs)
+    th = threads(msgs)
+    byid = {m["id"]: m for m in msgs}
+    out = ["# Unresolved items, for human review", "",
+           f"Compiled {now()} by `parley {me} compile`. Sources: threads still open in the bus, each negotiator's",
+           "`disputes.md`, and the cross-reviews. Rule on a thread with",
+           "`parley H post RUL -t <T> \"<ruling>\"`.", ""]
+    disp = [t for t in th.values() if t["state"] in ("disputed", "open", "countered", "rejected", "asked")]
+    out += [f"## 1. Threads still not closed in the bus ({len(disp)})", ""]
+    if not disp:
+        out += ["None.", ""]
+    for t in sorted(disp, key=tnum):
+        out.append(f"### {t['id']} [{t['state']}] {t['opener']}>{t['peer']}: {t['title']}")
+        out.append("")
+        for i in t["msgs"]:
+            m = byid[i]
+            out += [f"**#{i} {m['from']} {m['v']}**", "```", m["body"], "```"]
+        out.append("")
+    n = 2
+    for p, d in parts().items():
+        f = OUT / p / "disputes.md"
+        if f.exists():
+            out += [f"## {n}. Unresolved disputes as written by {p} ({d.get('name', '')})", "", f.read_text().strip(), ""]
+            n += 1
+    for p in parts():
+        for f in sorted((OUT / p).glob("review-of-*.md")) if (OUT / p).exists() else []:
+            out += [f"## {n}. {p}'s review: {f.stem}", "", f.read_text().strip(), ""]
+            n += 1
+    for p, d in parts().items():
+        f = OUT / p / "plan.md"
+        if p not in negotiators() and f.exists():
+            out += [f"## {n}. Draft plan by {p} ({d.get('name', '')}), not final", "", f.read_text().strip(), ""]
+            n += 1
+    dest = OUT / "FOR-HUMAN-REVIEW.md"
+    OUT.mkdir(exist_ok=True)
+    dest.write_text("\n".join(out))
+    print(f"wrote {dest}")
+
+
+def cmd_summary(me, a):
+    """Print a THREADS.md draft from the log: what is open (with the current terms) and what is settled."""
+    msgs = load()
+    th = threads(msgs)
+    rows = sorted(th.values(), key=tnum)
+    openr = [t for t in rows if t["state"] not in CLOSED]
+    out = ["# THREADS: where the negotiation stands", "",
+           f"Draft written {now()[:10]} from the log ({len(msgs)} messages). Edit it: keep what still constrains "
+           "next steps, drop the rest (the full log and LEDGER.md stay).", "",
+           "## A. Open or waiting", "", "| Thread | Ball | State | Current terms |", "|---|---|---|---|"]
+    for t in openr:
+        terms = (t["terms"] or t["title"]).replace("\n", " / ").replace("|", "\\|")[:240]
+        out.append(f"| **{t['id']}** {t['title'][:60]} | {t['ball'] or '-'} | {t['state']} | {terms} |")
+    if not openr:
+        out.append("| none | | | |")
+    out += ["", "## B. Settled outcomes that can still affect next steps", ""]
+    for t in rows:
+        if t["state"] in ("agreed", "ruled"):
+            body = (t["ruling"] if t["state"] == "ruled" else t["terms"]) or ""
+            out.append(f"- [{t['id']}] {t['title'][:70]}: {body.splitlines()[0][:120] if body else ''}" if body else f"- [{t['id']}] {t['title']}")
+    out += ["", "## C. Everything else", "",
+            "Settled history lives in the log (`bus/messages.jsonl`, `LEDGER.md`) and `archive/`; do not reread it unless a thread above points there."]
+    print("\n".join(out))
+
+
+def cmd_roles(me, a):
+    rows = ["| Role | Kind | What | Repository (start folder) | Model | Part |", "|---|---|---|---|---|---|"]
+    for p, d in parts().items():
+        repo = d.get("repo", "")
+        repo = ", ".join(repo) if isinstance(repo, list) else repo
+        rows.append(f"| `{p}` | {d.get('kind', '')} | {d.get('name', '')} | {repo} | {d.get('model', '')} | {d.get('role', '')} |")
+    print("\n".join(rows))
+
+
+def cmd_settings(me, a):
+    """Print the .claude/settings.local.json snippet for a role's start folder."""
+    who = rid(a.role)
+    if who not in parts():
+        die(f"unknown role {who}")
+    d = parts()[who]
+    binp = str(ROOT / "bin" / "parley")
+    allow = [f"Bash({binp}:*)", f"Read({ROOT}/**)"]
+    repos = d.get("reads") or d.get("repo") or []
+    repos = [repos] if isinstance(repos, str) else repos
+    allow += [f"Read({r}/**)" for r in repos if r.startswith("/")]
+    allow += d.get("extra_allow", [])
+    snippet = {"permissions": {"allow": allow, "additionalDirectories": [str(ROOT)]}}
+    if d.get("kind") != "implementer" and not d.get("can_change"):
+        snippet["permissions"]["deny"] = cfg().get("read_only_deny", DEFAULT_READ_ONLY_DENY) + d.get("extra_deny", [])
+    print(json.dumps(snippet, indent=2))
+    print(f"# write this to <start folder of {who}>/.claude/settings.local.json (keep it out of git)", file=sys.stderr)
+
+
+def fill(text, who):
+    d = parts()[who]
+    repo = d.get("repo", "")
+    repo = "\n".join(f"  {r}" for r in repo) if isinstance(repo, list) else repo
+    others = "\n".join(f"  {p} ({x.get('kind', '')}): {x.get('name', '')}" for p, x in parts().items() if p not in (who, "H"))
+    rep = {"{{role}}": who, "{{kind}}": d.get("kind", ""), "{{name}}": d.get("name", ""), "{{repo}}": repo,
+           "{{part}}": d.get("role", ""), "{{task}}": d.get("task", "Run `inbox`, handle your turns, then wait."),
+           "{{model}}": d.get("model", ""), "{{others}}": others, "{{bin}}": str(ROOT / "bin" / "parley"),
+           "{{root}}": str(ROOT), "{{project}}": cfg().get("project", "")}
+    for k, v in rep.items():
+        text = text.replace(k, v)
+    return text
+
+
+def cmd_kickoff(me, a):
+    """Print the first prompt to paste into a freshly started role session."""
+    who = rid(a.role)
+    if who not in parts():
+        die(f"unknown role {who}")
+    p = ROOT / "templates" / "kickoff.md"
+    print(fill(p.read_text(), who).strip())
+
+
+def copy_ignore(_dir, names):
+    return [n for n in names if n in (".lock", ".history", "__pycache__", ".DS_Store")]
+
+
+def cmd_archive(me, a):
+    """Snapshot the working documents and the bus into archive/<label>/ (do this before consolidating)."""
+    if me != "H":
+        die("only H (or the facilitator, acting as H) may archive")
+    dest = ROOT / "archive" / a.label
+    if dest.exists():
+        die(f"{dest} already exists")
+    dest.mkdir(parents=True)
+    for f in ("CONTEXT.md", "THREADS.md", "GLOSSARY.md", "PROTOCOL.md", "FACILITATOR.md", "README.md", "LEDGER.md"):
+        if (ROOT / f).exists():
+            shutil.copy(ROOT / f, dest / f)
+    for d in ("sessions", "bus", "output", "templates"):
+        if (ROOT / d).exists():
+            shutil.copytree(ROOT / d, dest / d, ignore=copy_ignore, dirs_exist_ok=True)
+    print(f"archived to {dest}; now trim CONTEXT.md, THREADS.md, briefs and plans (originals stay here)")
+
+
+def cmd_round(me, a):
+    """Start a new round: archive phase progress and deliverables, keep messages and threads."""
+    if me != "H":
+        die("only H may start a round")
+    with locked():
+        cur = current_round()
+        n = a.n if a.n else cur + 1
+        if n <= cur:
+            die(f"current round is {cur}; the new round must be higher")
+        arch = ROOT / "archive" / f"round{cur}"
+        arch.mkdir(parents=True, exist_ok=True)
+        if OUT.exists():
+            shutil.copytree(OUT, arch / "output", dirs_exist_ok=True)
+        if LEDGER.exists():
+            shutil.copy(LEDGER, arch / "LEDGER.md")
+        if PHASES.exists():
+            shutil.move(str(PHASES), str(arch / "phases.json"))
+        (BUS / "round").write_text(str(n))
+        (BUS / "round.started").write_text(str(time.time()))
+        write_ledger()
+    print(f"round {n} started; round {cur} phases and deliverables archived in {arch}")
+    print("messages and threads carry over; deliverables stay in output/ until rewritten (old ones in .history/)")
+
+
+def cmd_reset(me, a):
+    if me != "H":
+        die("only H may reset")
+    if not a.yes:
+        die("this archives bus/ and output/ and starts empty; pass --yes")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    arch = ROOT / "archive" / stamp
+    arch.mkdir(parents=True)
+    for d in (BUS, OUT):
+        if d.exists():
+            shutil.move(str(d), str(arch / d.name))
+    if LEDGER.exists():
+        shutil.move(str(LEDGER), str(arch / LEDGER.name))
+    ensure()
+    write_ledger([])
+    print(f"archived to {arch}; bus is empty")
+
+
+def write_brief(who, overwrite=False):
+    d = parts()[who]
+    dest = SESS / f"{who}.md"
+    if dest.exists() and not overwrite:
+        return False
+    src = None
+    for base in (ROOT / "roles", TOOL / "scaffold" / "roles"):
+        if (base / f"{d.get('kind', 'witness')}.md").exists():
+            src = base / f"{d.get('kind', 'witness')}.md"
+            break
+    if not src:
+        die(f"no brief template for kind {d.get('kind')}")
+    SESS.mkdir(exist_ok=True)
+    dest.write_text(fill(src.read_text(), who))
+    return True
+
+
+def cmd_role(me, a):
+    if me != "H":
+        die("only H (or the facilitator, acting as H) may change roles")
+    c = cfg()
+    if a.action == "list":
+        return cmd_roles(me, a)
+    if a.action == "brief":
+        if a.id not in c["participants"]:
+            die(f"unknown role {a.id}")
+        write_brief(a.id, overwrite=True)
+        print(f"wrote {SESS / (a.id + '.md')}")
+        return
+    if a.action == "add":
+        if not a.id or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}", a.id):
+            die("role id: 1-16 chars, letters, digits, - _; starts with a letter")
+        if a.id in c["participants"] or a.id == "*":
+            die(f"{a.id} already exists")
+        if a.kind not in KINDS:
+            die(f"--kind is one of {', '.join(KINDS)}")
+        entry = {"name": a.name or a.id, "kind": a.kind, "role": a.part or "", "negotiates": a.kind == "negotiator"}
+        if a.repo:
+            entry["repo"] = a.repo if len(a.repo) > 1 else a.repo[0]
+        if a.model:
+            entry["model"] = a.model
+        if a.kind == "reviewer":
+            entry["silent"] = True
+        c["participants"][a.id] = entry
+        CFG.write_text(json.dumps(c, indent=2) + "\n")
+        write_brief(a.id)
+        print(f"added {a.id} ({a.kind}); brief in sessions/{a.id}.md. Now: add it to CONTEXT.md R1 "
+              "(`parley H roles` prints the table), set review_pairs if it reviews, and run "
+              f"`parley H settings {a.id}` for its folder.")
+
+
+# ---------------------------------------------------------------- init
+def cmd_init(argv):
+    ap = argparse.ArgumentParser(prog="parley init")
+    ap.add_argument("dir")
+    ap.add_argument("--project", help="name of the negotiation topic (default: the folder name)")
+    ap.add_argument("--pack", action="append", default=[], help="glossary pack from packs/ (repeatable)")
+    ap.add_argument("--git", action="store_true", help="git init the workspace")
+    a = ap.parse_args(argv)
+    dest = Path(a.dir).expanduser().resolve()
+    if (dest / "parley.json").exists():
+        die(f"{dest} already holds a workspace")
+    dest.mkdir(parents=True, exist_ok=True)
+    project = a.project or dest.name
+    binp = dest / "bin" / "parley"
+    rep = {"{{root}}": str(dest), "{{bin}}": str(binp), "{{project}}": project, "{{date}}": datetime.now().strftime("%Y-%m-%d"),
+           "{{tool}}": str(TOOL)}
+    src = TOOL / "scaffold"
+    for f in sorted(src.rglob("*")):
+        rel = f.relative_to(src)
+        if rel.parts[0] == "roles" or f.is_dir() or f.name == ".DS_Store":
+            continue
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = f.read_text()
+        for k, v in rep.items():
+            text = text.replace(k, v)
+        target.write_text(text)
+    # glossary packs go before the emergent-codes section
+    gl = dest / "GLOSSARY.md"
+    for pk in a.pack:
+        pf = TOOL / "packs" / f"{pk}.md"
+        if not pf.exists():
+            die(f"no pack {pk}; one of {', '.join(p.stem for p in (TOOL / 'packs').glob('*.md'))}")
+        text = gl.read_text()
+        gl.write_text(text.replace("<!-- PACKS -->", pf.read_text().strip() + "\n\n<!-- PACKS -->"))
+    gl.write_text(gl.read_text().replace("<!-- PACKS -->\n", "").replace("<!-- PACKS -->", ""))
+    (dest / "bin").mkdir(exist_ok=True)
+    binp.write_text(f'#!/bin/sh\nPARLEY_ROOT="{dest}" exec python3 "{TOOL}/bin/parley" "$@"\n')
+    binp.chmod(0o755)
+    for d in ("bus", "output", "archive"):
+        (dest / d).mkdir(exist_ok=True)
+    setup(dest)
+    for who in parts():
+        if who != "H":
+            write_brief(who)
+    ensure()
+    write_ledger([])
+    if a.git:
+        subprocess.run(["git", "init", "-q"], cwd=dest)
+    print(f"workspace ready: {dest}")
+    print(f"  CLI for every session:  {binp}")
+    print("  next: edit parley.json (roles, repos), CONTEXT.md (rules R1..), then `parley H roles`, "
+          "`parley H settings <role>`, `parley H kickoff <role>`. Read docs/PLAYBOOK.md in the parley repository.")
+
+
+# ---------------------------------------------------------------- help / main
+def cmd_help(me=None, a=None):
+    print(__doc__)
+    print("Commands (prefix each with `parley <ME>`):")
+    rows = [
+        ("brief", "print your role brief, CONTEXT, the protocol cheat sheet and your open turns"),
+        ("inbox [--peek] [--short]", "show unread messages for you, then mark them read"),
+        ("wait [--timeout S] [--any] [--until Pn]", "block until a message, a phase change, or (--until) all negotiators closed Pn"),
+        ("post VERB [-t T] [--to X] [--re N] [BODY|-]", "send; BODY '-' or omitted reads stdin"),
+        ("threads [--mine|--open|--all] [--state S]", "list threads (default: ones you are in)"),
+        ("thread T", "full history of one thread"),
+        ("log [--since N] [--follow] [--short]", "the raw log (H: --follow to watch live)"),
+        ("status", "who is unread / holding the ball / phase progress"),
+        ("phase P done [--force]", "close a phase for yourself (checks its exit criteria)"),
+        ("doc put KIND < file", "write output/<ME>/<KIND>.md (old version goes to .history/)"),
+        ("doc get KIND [--who ID]", "read a deliverable"),
+        ("code add CODE \"meaning\" | code list", "register / list emergent codes in GLOSSARY.md"),
+        ("glossary [SECTION]", "print GLOSSARY.md, or the sections whose title matches"),
+        ("template KIND", "print the template for a deliverable"),
+        ("tool [NAME] [--force]", "run a configured shared command once for everyone (credential refresh etc.)"),
+        ("ledger", "regenerate LEDGER.md"),
+        ("-- for H and the facilitator --", ""),
+        ("compile", "build output/FOR-HUMAN-REVIEW.md"),
+        ("summary", "print a THREADS.md draft from the log"),
+        ("roles", "print the roles table for CONTEXT.md"),
+        ("role add ID --kind K [--name N] [--repo P]... | role brief ID", "add a participant and its brief / rewrite a brief"),
+        ("settings ROLE", "print the .claude/settings.local.json snippet for that role's start folder"),
+        ("kickoff ROLE", "print the first prompt for a fresh session of that role"),
+        ("archive LABEL", "snapshot documents, bus and output to archive/LABEL before consolidating"),
+        ("round [N]", "start a new round: reset phases, keep threads, archive deliverables"),
+        ("reset --yes", "archive bus and output, start over"),
+    ]
+    for c, d in rows:
+        print(f"  {c:<56}{d}")
+    print("\nVerbs:")
+    for v, d in VERBS.items():
+        print(f"  {v:<5}{d}")
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        cmd_help()
+        return
+    if argv[0] in ("-V", "--version", "version"):
+        print(f"parley {VERSION}")
+        return
+    if argv[0] == "init":
+        cmd_init(argv[1:])
+        return
+    setup(find_root())
+    me = rid(argv[0])
+    if me not in parts():
+        die(f"first argument is who you are: {', '.join(parts())}")
+    ap = argparse.ArgumentParser(prog=f"parley {me}")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sp.add_parser("post")
+    p.add_argument("verb")
+    p.add_argument("body", nargs="?")
+    p.add_argument("-t", "--thread")
+    p.add_argument("--to")
+    p.add_argument("--re", type=int)
+    p.add_argument("--force", action="store_true")
+
+    p = sp.add_parser("inbox")
+    p.add_argument("--peek", action="store_true")
+    p.add_argument("--short", action="store_true")
+
+    p = sp.add_parser("wait")
+    p.add_argument("--timeout", type=int, default=1800)
+    p.add_argument("--interval", type=float, default=3)
+    p.add_argument("--any", action="store_true")
+    p.add_argument("--until", help="also return as soon as every negotiator has closed this phase (immediately if already)")
+
+    p = sp.add_parser("threads")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--mine", action="store_true")
+    g.add_argument("--open", action="store_true")
+    g.add_argument("--all", action="store_true")
+    p.add_argument("--state")
+
+    p = sp.add_parser("thread")
+    p.add_argument("id")
+
+    p = sp.add_parser("log")
+    p.add_argument("--since", type=int, default=0)
+    p.add_argument("--follow", action="store_true")
+    p.add_argument("--short", action="store_true")
+
+    sp.add_parser("status")
+
+    p = sp.add_parser("phase")
+    p.add_argument("phase")
+    p.add_argument("done", nargs="?", default="done")
+    p.add_argument("--force", action="store_true")
+
+    p = sp.add_parser("doc")
+    p.add_argument("action", choices=["put", "get"])
+    p.add_argument("kind")
+    p.add_argument("--who")
+
+    p = sp.add_parser("code")
+    p.add_argument("action", choices=["add", "list"])
+    p.add_argument("code", nargs="?")
+    p.add_argument("meaning", nargs="?")
+
+    sp.add_parser("brief")
+    p = sp.add_parser("tool")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--force", action="store_true")
+    p = sp.add_parser("glossary")
+    p.add_argument("section", nargs="?")
+    p = sp.add_parser("template")
+    p.add_argument("kind")
+    sp.add_parser("ledger")
+    sp.add_parser("compile")
+    sp.add_parser("summary")
+    sp.add_parser("roles")
+    p = sp.add_parser("settings")
+    p.add_argument("role")
+    p = sp.add_parser("kickoff")
+    p.add_argument("role")
+    p = sp.add_parser("archive")
+    p.add_argument("label")
+    p = sp.add_parser("role")
+    p.add_argument("action", choices=["add", "list", "brief"])
+    p.add_argument("id", nargs="?")
+    p.add_argument("--kind", default="witness")
+    p.add_argument("--name")
+    p.add_argument("--part", help="one line: what this role does")
+    p.add_argument("--repo", action="append")
+    p.add_argument("--model")
+    p = sp.add_parser("round")
+    p.add_argument("n", nargs="?", type=int)
+    p = sp.add_parser("reset")
+    p.add_argument("--yes", action="store_true")
+    sp.add_parser("help")
+
+    a = ap.parse_args(argv[1:])
+    fn = {
+        "post": cmd_post, "inbox": cmd_inbox, "wait": cmd_wait, "threads": cmd_threads,
+        "thread": cmd_thread, "log": cmd_log, "status": cmd_status, "phase": cmd_phase,
+        "doc": cmd_doc, "code": cmd_code, "brief": cmd_brief, "compile": cmd_compile, "summary": cmd_summary,
+        "roles": cmd_roles, "settings": cmd_settings, "kickoff": cmd_kickoff, "archive": cmd_archive,
+        "role": cmd_role, "reset": cmd_reset, "round": cmd_round, "help": lambda me, a: cmd_help(),
+        "glossary": cmd_glossary, "tool": cmd_tool, "template": cmd_template,
+        "ledger": lambda me, a: (write_ledger(), print(f"wrote {LEDGER}")),
+    }[a.cmd]
+    fn(me, a)
+
+
+if __name__ == "__main__":
+    main()

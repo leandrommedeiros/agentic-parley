@@ -1,0 +1,66 @@
+{
+  "project": "{{project}}",
+  "participants": {
+    "alpha": {
+      "name": "party-alpha",
+      "kind": "negotiator",
+      "role": "owns the decisions about codebase A; judges requests from beta; writes agreements, plan, disputes",
+      "negotiates": true,
+      "repo": "/path/to/repo-a",
+      "model": "sonnet"
+    },
+    "beta": {
+      "name": "party-beta",
+      "kind": "negotiator",
+      "role": "owns the plan for codebase B; sends requests to alpha; writes agreements, plan, disputes",
+      "negotiates": true,
+      "repo": "/path/to/repo-b",
+      "model": "sonnet"
+    },
+    "witness": {
+      "name": "reference-project",
+      "kind": "witness",
+      "role": "the only role that reads the reference project; answers Q with facts, refs and confidence",
+      "negotiates": false,
+      "repo": "/path/to/reference-repo",
+      "model": "sonnet"
+    },
+    "impl": {
+      "name": "implementer",
+      "kind": "implementer",
+      "role": "builds beta's implementation plan; the only role that changes anything",
+      "negotiates": false,
+      "repo": ["/path/to/repo-b"],
+      "model": "opus"
+    },
+    "rev": {
+      "name": "reviewer",
+      "kind": "reviewer",
+      "role": "independent review of all deliverables; fresh context, different model, silent",
+      "negotiates": false,
+      "silent": true,
+      "repo": "reads every codebase; home folder <workspace>/reviewer",
+      "model": "a different model from the authors"
+    },
+    "H": {
+      "name": "human",
+      "kind": "human",
+      "role": "arbiter: rules on disputes, steers, decides when rounds and handovers happen",
+      "negotiates": false
+    }
+  },
+  "aliases": {},
+  "limits": { "body_soft": 700, "body_hard": 1600, "max_adj": 3 },
+  "review_pairs": { "alpha": "beta", "beta": "alpha", "rev": "ALL" },
+  "freeze_after": "P1",
+  "phases": [
+    { "id": "P0", "name": "orient", "exit": ["inf"] },
+    { "id": "P1", "name": "negotiate", "exit": ["no_ball"] },
+    { "id": "P2", "name": "freeze", "exit": ["no_ball"] },
+    { "id": "P3", "name": "write", "exit": ["docs"], "docs": ["agreements", "plan", "disputes"] },
+    { "id": "P4", "name": "cross-review", "exit": ["review"] },
+    { "id": "P5", "name": "human", "exit": [] }
+  ],
+  "doc_kinds": ["agreements", "plan", "disputes", "review", "implementation-plan", "handover"],
+  "tools": {}
+}

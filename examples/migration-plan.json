@@ -1,0 +1,17 @@
+{
+  "project": "legacy migration",
+  "participants": {
+    "owner":  {"name": "migration-owner", "kind": "negotiator", "negotiates": true, "model": "sonnet",
+               "role": "owns the target system and the migration plan; takes requirements from the three teams",
+               "repo": "/path/to/target-system"},
+    "teamA":  {"name": "team-a", "kind": "witness", "model": "sonnet", "role": "states how team A uses the legacy system", "repo": "/path/to/team-a"},
+    "teamB":  {"name": "team-b", "kind": "witness", "model": "sonnet", "role": "states how team B uses the legacy system", "repo": "/path/to/team-b"},
+    "teamC":  {"name": "team-c", "kind": "witness", "model": "sonnet", "role": "states how team C uses the legacy system", "repo": "/path/to/team-c"},
+    "impl":   {"name": "implementer", "kind": "implementer", "model": "opus", "role": "builds the migration plan", "repo": "/path/to/target-system"},
+    "rev":    {"name": "reviewer", "kind": "reviewer", "silent": true, "model": "a different model", "role": "independent review", "repo": "reads everything"},
+    "H":      {"name": "human", "kind": "human", "role": "arbiter"}
+  },
+  "review_pairs": {"rev": "ALL"},
+  "freeze_after": null,
+  "phases": [{"id": "P0", "name": "orient", "exit": ["inf"]}, {"id": "P3", "name": "write", "exit": ["docs"], "docs": ["plan"]}]
+}

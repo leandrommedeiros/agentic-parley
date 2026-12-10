@@ -1,0 +1,91 @@
+#!/bin/sh
+# End-to-end smoke test: scaffold a workspace in a temp dir and walk a negotiation through every phase.
+set -eu
+TOOL="$(cd "$(dirname "$0")/.." && pwd)"
+W="$(mktemp -d)/ws"
+P="$TOOL/bin/parley"
+fail() { echo "FAIL: $1" >&2; exit 1; }
+expect_fail() { if "$@" >/dev/null 2>&1; then fail "should have failed: $*"; fi; }
+
+"$P" init "$W" --project smoke --pack software-change >/dev/null
+B="$W/bin/parley"
+[ -x "$B" ] || fail "wrapper missing"
+grep -q "IFACE" "$W/GLOSSARY.md" || fail "pack not merged"
+grep -q "PACKS" "$W/GLOSSARY.md" && fail "pack marker left behind"
+[ -f "$W/sessions/alpha.md" ] || fail "brief missing"
+
+# P0
+for r in alpha beta witness; do "$B" $r post INF --to '*' "inventory of $r" >/dev/null; "$B" $r phase P0 done >/dev/null; done
+expect_fail "$B" impl phase P0 done            # implementer posted no INF
+
+# negotiation: legal and illegal moves
+"$B" beta post REQ --to alpha "HOOK @alpha:x
+why: need it
+c:H" >/dev/null
+expect_fail "$B" beta post ACC -t T4 "x"        # ball is alpha's
+expect_fail "$B" alpha post REJ -t T4 "no reason code"
+"$B" alpha post ADJ -t T4 "HOOK narrower
+cost:S" >/dev/null
+"$B" beta post ADJ -t T4 "HOOK narrower, with cond" >/dev/null
+"$B" alpha post ADJ -t T4 "third" >/dev/null
+"$B" beta post ADJ -t T4 "fourth" >/dev/null 2>&1 || true
+"$B" beta post ACC -t T4 "cond: tests" >/dev/null 2>&1 || "$B" alpha post ACC -t T4 "cond: tests" >/dev/null
+"$B" beta threads --all | grep -q "agreed" || fail "T4 should be agreed"
+
+# question to witness
+"$B" alpha post Q --to witness "who uses X?" >/dev/null
+"$B" witness post A -t T5 "nobody; c:H" >/dev/null
+# reviewer is silent
+expect_fail "$B" rev post INF --to '*' "hi"
+# only H rules
+"$B" alpha post REQ --to beta "second topic" >/dev/null
+"$B" beta post DSP -t T6 "R:NOEV both positions" >/dev/null
+expect_fail "$B" alpha post RUL -t T6 "me"
+"$B" H post RUL -t T6 "do it" >/dev/null
+"$B" H threads --all | grep -q ruled || fail "T6 should be ruled"
+
+# phases and freeze
+"$B" alpha phase P1 done >/dev/null; "$B" beta phase P1 done >/dev/null
+expect_fail "$B" alpha post REQ --to beta "late request"
+"$B" H status | grep -q FROZEN || fail "status should say FROZEN"
+"$B" alpha phase P2 done >/dev/null; "$B" beta phase P2 done >/dev/null
+expect_fail "$B" alpha phase P3 done            # documents missing
+for r in alpha beta; do for k in agreements plan disputes; do echo "# $k $r" | "$B" $r doc put $k >/dev/null; done; "$B" $r phase P3 done >/dev/null; done
+expect_fail "$B" alpha phase P4 done            # review missing
+echo "# review" | "$B" alpha doc put review >/dev/null
+echo "# review" | "$B" beta doc put review >/dev/null
+"$B" alpha phase P4 done >/dev/null; "$B" beta phase P4 done >/dev/null
+"$B" alpha doc get review | grep -q review || fail "doc get review"
+
+# human tools
+"$B" H compile | grep -q FOR-HUMAN || fail "compile"
+"$B" H summary | grep -q "THREADS" || fail "summary"
+"$B" H roles | grep -q "alpha" || fail "roles"
+"$B" H settings impl 2>/dev/null | grep -q '"allow"' || fail "settings"
+"$B" H settings alpha 2>/dev/null | grep -q '"deny"' || fail "read-only role should get deny rules"
+"$B" H settings impl 2>/dev/null | grep -q '"deny"' && fail "implementer must not get deny rules"
+"$B" H kickoff witness | grep -q "You are witness" || fail "kickoff"
+"$B" H role add wit2 --kind witness --name second --repo /tmp >/dev/null
+[ -f "$W/sessions/wit2.md" ] || fail "role add brief"
+"$B" wit2 post INF --to alpha "hello" >/dev/null
+"$B" alpha code add TESTCODE "a test" >/dev/null
+"$B" H archive snap | grep -q archived || fail "archive"
+"$B" H round | grep -q "round 2" || fail "round"
+"$B" alpha brief | grep -q "CHEAT SHEET" || fail "brief"
+[ "$("$B" H post INF --to alpha "after round" | grep -c posted)" = 1 ] || fail "post after round"
+
+# shared tool
+cat > "$W/t.sh" <<'EOT'
+#!/bin/sh
+echo "secret-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+exit 0
+EOT
+chmod +x "$W/t.sh"
+python3 - "$W" <<'EOT'
+import json,sys
+p=sys.argv[1]+"/parley.json"; c=json.load(open(p)); c["tools"]={"login":{"cmd":[sys.argv[1]+"/t.sh"],"fresh_secs":60,"help":"test"}}
+json.dump(c,open(p,"w"))
+EOT
+"$B" alpha tool login | grep -q "done" || fail "tool run"
+"$B" beta tool login | grep -q "not running again" || fail "tool cooldown"
+echo "OK: smoke test passed ($W)"

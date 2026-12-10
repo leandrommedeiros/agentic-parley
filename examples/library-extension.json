@@ -1,0 +1,25 @@
+{
+  "project": "library extension",
+  "participants": {
+    "upstream":   {"name": "upstream-library", "kind": "negotiator", "negotiates": true, "model": "sonnet",
+                   "role": "owns the library; judges requests for extension points; the owner implements agreed changes by hand",
+                   "repo": "/path/to/upstream-library"},
+    "downstream": {"name": "downstream-packages", "kind": "negotiator", "negotiates": true, "model": "sonnet",
+                   "role": "owns the plan that builds on the library; sends requests; the implementer builds its plan",
+                   "repo": ["/path/to/downstream-packages", "/path/to/downstream-tooling"]},
+    "reference":  {"name": "reference-project", "kind": "witness", "model": "sonnet",
+                   "role": "the project the library grew out of; answers how things are done there; the library wins on differences",
+                   "repo": "/path/to/reference-project"},
+    "app":        {"name": "application", "kind": "witness", "model": "sonnet",
+                   "role": "the application that will adopt the result; states how the current packages are used",
+                   "repo": "/path/to/application"},
+    "impl":       {"name": "implementer", "kind": "implementer", "model": "opus",
+                   "role": "builds downstream's implementation plan; the only role that changes code",
+                   "repo": ["/path/to/downstream-packages", "/path/to/downstream-tooling"]},
+    "rev":        {"name": "reviewer", "kind": "reviewer", "silent": true, "model": "a different model",
+                   "role": "independent review against all codebases", "repo": "reads everything"},
+    "H":          {"name": "human", "kind": "human", "role": "arbiter"}
+  },
+  "review_pairs": {"upstream": "downstream", "downstream": "upstream", "rev": "ALL"},
+  "freeze_after": "P1"
+}

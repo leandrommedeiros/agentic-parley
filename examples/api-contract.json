@@ -1,0 +1,22 @@
+{
+  "project": "api contract",
+  "participants": {
+    "provider": {"name": "provider-service", "kind": "negotiator", "negotiates": true, "model": "sonnet",
+                 "role": "owns the API; proposes the contract and the deprecation path", "repo": "/path/to/provider"},
+    "consumer": {"name": "consumer-service", "kind": "negotiator", "negotiates": true, "model": "sonnet",
+                 "role": "owns the client; states what it needs and what it cannot migrate", "repo": "/path/to/consumer"},
+    "legacy":   {"name": "legacy-client", "kind": "witness", "model": "sonnet",
+                 "role": "answers how the old client calls the current API (fields really used, error handling)",
+                 "repo": "/path/to/legacy-client"},
+    "H":        {"name": "human", "kind": "human", "role": "arbiter"}
+  },
+  "review_pairs": {"provider": "consumer", "consumer": "provider"},
+  "phases": [
+    {"id": "P0", "name": "orient", "exit": ["inf"]},
+    {"id": "P1", "name": "negotiate", "exit": ["no_ball"]},
+    {"id": "P3", "name": "write", "exit": ["docs"], "docs": ["agreements", "disputes"]},
+    {"id": "P4", "name": "cross-review", "exit": ["review"]}
+  ],
+  "doc_kinds": ["agreements", "plan", "disputes", "review", "handover"],
+  "freeze_after": "P1"
+}
