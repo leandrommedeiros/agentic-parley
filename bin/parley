@@ -74,12 +74,17 @@ ROOT = BUS = MSGS = LOCKF = CURS = PHASES = OUT = LEDGER = GLOSS = CFG = SESS = 
 def find_root():
     env = os.environ.get("PARLEY_ROOT")
     if env:
-        return Path(env).resolve()
+        return Path(os.path.abspath(env))
     cur = Path.cwd().resolve()
     for d in [cur, *cur.parents]:
         if (d / "parley.json").exists():
             return d
     die("no workspace: set PARLEY_ROOT, run from inside one, or create one with `parley init DIR`")
+
+
+def bin_path():
+    """The command roles must call: PARLEY_BIN (set by the workspace wrapper) or <workspace>/bin/parley."""
+    return os.environ.get("PARLEY_BIN") or str(ROOT / "bin" / "parley")
 
 
 def setup(root):
@@ -868,7 +873,7 @@ def cmd_settings(me, a):
     if who not in parts():
         die(f"unknown role {who}")
     d = parts()[who]
-    binp = str(ROOT / "bin" / "parley")
+    binp = bin_path()
     allow = [f"Bash({binp}:*)", f"Read({ROOT}/**)"]
     repos = d.get("reads") or d.get("repo") or []
     repos = [repos] if isinstance(repos, str) else repos
@@ -888,7 +893,7 @@ def fill(text, who):
     others = "\n".join(f"  {p} ({x.get('kind', '')}): {x.get('name', '')}" for p, x in parts().items() if p not in (who, "H"))
     rep = {"{{role}}": who, "{{kind}}": d.get("kind", ""), "{{name}}": d.get("name", ""), "{{repo}}": repo,
            "{{part}}": d.get("role", ""), "{{task}}": d.get("task", "Run `inbox`, handle your turns, then wait."),
-           "{{model}}": d.get("model", ""), "{{others}}": others, "{{bin}}": str(ROOT / "bin" / "parley"),
+           "{{model}}": d.get("model", ""), "{{others}}": others, "{{bin}}": bin_path(),
            "{{root}}": str(ROOT), "{{project}}": cfg().get("project", "")}
     for k, v in rep.items():
         text = text.replace(k, v)
@@ -1055,7 +1060,7 @@ def cmd_init(argv):
         gl.write_text(text.replace("<!-- PACKS -->", pf.read_text().strip() + "\n\n<!-- PACKS -->"))
     gl.write_text(gl.read_text().replace("<!-- PACKS -->\n", "").replace("<!-- PACKS -->", ""))
     (dest / "bin").mkdir(exist_ok=True)
-    binp.write_text(f'#!/bin/sh\nPARLEY_ROOT="{dest}" exec python3 "{TOOL}/bin/parley" "$@"\n')
+    binp.write_text(f'#!/bin/sh\nPARLEY_ROOT="{dest}" PARLEY_BIN="{binp}" exec python3 "{TOOL}/bin/parley" "$@"\n')
     binp.chmod(0o755)
     for d in ("bus", "output", "archive"):
         (dest / d).mkdir(exist_ok=True)

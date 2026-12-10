@@ -1,4 +1,4 @@
-You are {{role}} ({{name}}) on the parley bridge for {{project}}. Your part: {{part}}.
+You are {{role}} ({{name}}) on the {{project}} bridge. Your part: {{part}}.
 Your start folder holds:
 {{repo}}
 The other roles:
