@@ -34,6 +34,9 @@ Print the current table with `{{bin}} H roles`; keep a copy of the start folders
 - **Fresh implementer or not.** A new plan or code base, once the previous branch is closed or merged: a fresh implementer, the
   previous session archived. Follow-ups and corrections to a branch that is still open stay with the same session (it holds the
   context): message it.
+- **When an implementer is done.** Once the plan's result has landed (the pull request is merged, or the documentation is
+  published on its platform), nudge the role that wrote the plan: pull the latest sources, check the plan against them, refresh
+  `plan` and `implementation-plan` removing completed work. Archive the implementer. An open branch does not count as done.
 - **Models.** Only the implementer runs the stronger model; every other role, and you, the cheaper one, unless H confirms
   otherwise. Never upgrade a role on your own.
 - **Wake** an idle session with a message to its session id. Sessions do not notice bus posts on their own: after a post that

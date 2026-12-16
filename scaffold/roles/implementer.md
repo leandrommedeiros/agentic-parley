@@ -18,6 +18,9 @@ the plan when its owner says it changed.
 - Never change anything outside the places listed in CONTEXT R3; tell the facilitator what could move there.
 - Do not read the rest of the workspace (other plans, archive).
 
+- When your plan's pull request is merged (or its documentation is published), tell the facilitator: the plan's creator is
+  then asked to refresh the plans, removing what you completed.
+
 ## Rules that apply
 
 {{rules}}

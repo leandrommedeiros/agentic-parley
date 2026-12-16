@@ -62,6 +62,15 @@ role by itself: it asks H, and records the answer in CONTEXT (the models rule) s
   with the **same** session, which already holds the code and the reasoning, and message it. Do not start a new one for these.
 - When in doubt, ask whether the new work touches the branch the current session has open.
 
+### When an implementer is done: nudge the plan's creator
+
+An implementation plan is finished only when its result has landed: the pull request is **merged**, or, for documentation
+published on a platform (a wiki, a ticket tracker), it is **published**. At that point the facilitator nudges the role that
+wrote the plan (the negotiator who owns `implementation-plan.md`) to pull the latest sources, check the plan against them, and
+**refresh its plans, removing the completed work**, so the next implementer never reads finished tasks. Merged is the trigger,
+not "committed" or "pull request opened": a plan whose branch is still open stays as it is. If the plan's creator is
+archived, start a fresh one with its handover for this one task. The implementer is archived at the same time (see above).
+
 ## 3. Watch and steer
 
 - Watch: `$P H log --follow --short` in a terminal, `$P H status` (who is behind, who holds balls, FROZEN?), or `LEDGER.md`.

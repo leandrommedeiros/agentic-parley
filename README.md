@@ -103,6 +103,8 @@ exists for H.
   switch its model first.
 - **Fresh implementer per new plan or code base** once the previous branch is closed or merged; follow-ups to an open branch
   stay with the same session.
+- **Implementer done = landed**: once the pull request is merged (or documentation is published), the facilitator nudges the
+  plan's creator to pull the latest and refresh its plans, removing completed work.
 - **Only the implementer runs the stronger model**; every other role and the facilitator the cheaper one, unless H confirms.
 - **Retire a role cleanly** (`retire --remove`): brief and output to `archive/retired/`, removed from `parley.json`.
 - **Rules are data** (`rules.json` generates `CONTEXT.md` and each brief's rule list); `lint-refs` and `doctor` catch stale ids and
