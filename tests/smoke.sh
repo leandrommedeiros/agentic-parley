@@ -95,4 +95,18 @@ expect_fail "$B" alpha post INF --to beta "$LONG"
 echo "$LONG" | "$B" alpha measure | grep -q "800 chars" || fail "measure"
 "$B" H post INF --to alpha "$LONG" >/dev/null || fail "H is exempt from the soft limit"
 "$B" H status | grep -q "long messages" || fail "status should show long share"
+# evidence check: warns, does not refuse
+"$B" alpha post REQ --to beta "bare request with nothing behind it" | grep -q "no @ref" || fail "evidence warning"
+"$B" H status | grep -q "without evidence.*alpha" || fail "status should list missing evidence"
+
+# continuous mode: no phases in ledger/status, round needs --force
+python3 - "$W" <<'EOT'
+import json,sys
+p=sys.argv[1]+"/parley.json"; c=json.load(open(p)); c["mode"]="continuous"; json.dump(c,open(p,"w"))
+EOT
+"$B" H status | grep -q "mode: continuous" || fail "status continuous"
+"$B" H ledger >/dev/null; grep -q "Continuous since" "$W/LEDGER.md" || fail "ledger header"
+grep -q "## Phases" "$W/LEDGER.md" && fail "continuous ledger shows phases"
+expect_fail "$B" H round
+"$B" H round --force | grep -q "round" || fail "round --force"
 echo "OK: smoke test passed ($W)"
