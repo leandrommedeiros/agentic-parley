@@ -87,10 +87,28 @@ this way).
 
 ## Commands
 
-`parley help` lists everything. For roles: `brief`, `inbox`, `wait`, `post`, `threads`, `thread`, `status`, `phase`, `doc put|get`,
-`code add`, `glossary`, `template`, `tool`. For H and the facilitator: `compile`, `summary`, `roles`, `role add`, `settings`,
-`kickoff`, `archive`, `round`, `reset`, `log --follow`. `--force` on `post` and `phase` skips the turn, freeze and exit checks; it
+`parley help` lists everything. For roles: `brief`, `inbox`, `wait`, `post` (`--long` over the soft limit), `measure`, `threads`
+(`--stale`, `--json`), `thread`, `status`, `phase`, `doc put|get|diff|patch`, `code add`, `glossary`, `template`, `tool`, `whoami`.
+For H and the facilitator: `compile`, `summary [--write]`, `ledger [--full]`, `close`, `roles`, `role add`, `rule …`, `lint-refs`,
+`doctor`, `settings`, `kickoff [--fresh] [--task]`, `session`, `handover`, `retire [--remove]`, `archive`, `round`, `reset`,
+`log --follow`. A workspace can set `"mode": "continuous"` (no rounds or phases). `--force` on `post` and `phase` skips the turn, freeze and exit checks; it
 exists for H.
+
+## Working practices the tool supports
+
+- **Handovers** only when H asks; the role writes its own (`handover` prints the request, `doc put handover` stamps repository
+  heads), the facilitator checks and commits it, then archives the session without asking (`retire`).
+- **Auto-archive**: finished and handed-over role sessions are archived (by the app's setting, or by hand) and recorded.
+- **Fresh implementer stop**: `kickoff --fresh` makes a new implementer reply only `ready` and wait for `proceed`, so H can
+  switch its model first.
+- **Fresh implementer per new plan or code base** once the previous branch is closed or merged; follow-ups to an open branch
+  stay with the same session.
+- **Only the implementer runs the stronger model**; every other role and the facilitator the cheaper one, unless H confirms.
+- **Retire a role cleanly** (`retire --remove`): brief and output to `archive/retired/`, removed from `parley.json`.
+- **Rules are data** (`rules.json` generates `CONTEXT.md` and each brief's rule list); `lint-refs` and `doctor` catch stale ids and
+  template drift.
+
+[docs/PLAYBOOK.md](docs/PLAYBOOK.md) has each of these step by step.
 
 ## Requirements
 

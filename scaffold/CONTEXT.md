@@ -6,6 +6,9 @@ is read by every role at every start, so keep it short; history goes to `archive
 
 Rules R1-R12 are the generic skeleton: edit them to fit, keep the numbers. Add domain rules from R13 on.
 
+The rules below are generated from `rules.json`: change them with `parley H rule add|drop|supersede|applies` (never by hand),
+and each brief's "Rules that apply" list follows from the same data.
+
 ## 1. Roles and access
 
 **R1. Roles.** Names are the bus ids. (`parley H roles` prints this table from `parley.json`; paste it here.)
@@ -65,13 +68,15 @@ no commit hashes or baselines; plain language, not the bus vocabulary (no `REQ`/
 Start-up reading order: `sessions/<role>.md`, `CONTEXT.md`, `THREADS.md`, `output/<role>/handover.md`, then
 `{{bin}} <role> inbox`. Do not reread earlier rounds, `archive/` or settled threads unless the handover points to one.
 A role writes or refreshes its `handover` (`doc put handover`, template `template handover`) only when H asks; the last one
-stays valid until then. After a handover is written, checked and committed, the facilitator archives that session.
+stays valid until then. After a handover is written, checked and committed, the facilitator archives that session. A new plan
+or code base, once the previous branch is closed or merged, gets a fresh implementer; follow-ups to an open branch stay with
+the same session.
 
 **R12. Reports, models.** A role reports to the facilitator (one short message; without an id, `INF --to H` starting
 `facilitator:`) when the sources it works on changed significantly since its handover or plan; when agreeing or researching
 stalls on outdated or contradicting information; or when its context passes about half the window. The facilitator weighs
 `/compact` against a handover and suggests; H decides. Models: put the strongest model only where it changes the outcome
-(usually the implementer); everything else, including the facilitator, on a cheaper tier; read-only lookup subagents on the
+(only the implementer, unless H confirms another role); everything else, including the facilitator, on a cheaper tier; read-only lookup subagents on the
 cheapest tier, research and review subagents one up.
 
 ## 4. Domain rules (R13 and up)
