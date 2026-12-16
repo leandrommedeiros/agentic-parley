@@ -31,6 +31,7 @@
       "role": "builds beta's implementation plan; the only role that changes anything",
       "negotiates": false,
       "repo": ["/path/to/repo-b"],
+      "fresh_stop": true,
       "model": "opus"
     },
     "rev": {

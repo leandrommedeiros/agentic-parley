@@ -109,4 +109,23 @@ EOT
 grep -q "## Phases" "$W/LEDGER.md" && fail "continuous ledger shows phases"
 expect_fail "$B" H round
 "$B" H round --force | grep -q "round" || fail "round --force"
+# session registry, whoami, nudge
+"$B" H session facilitator --id local_fac --model sonnet --state running >/dev/null
+"$B" H session beta --id local_beta --model sonnet --state idle | grep -q local_beta || fail "session record"
+"$B" H session | grep -q "beta" || fail "session list"
+expect_fail "$B" alpha session beta --id x
+expect_fail "$B" H session beta --state bogus
+"$B" beta whoami | grep -q "facilitator: local_fac" || fail "whoami shows facilitator id"
+"$B" alpha post INF --to beta "sessions test" | grep -q "nudge: beta is local_beta" || fail "post should print the nudge"
+"$B" H status | grep -q "local_beta" || fail "status should list sessions"
+
+# kickoff variants and doctor
+"$B" H kickoff impl | grep -q "reply with only the word" || fail "role with fresh_stop gets the stop paragraph"
+"$B" H kickoff alpha | grep -q "reply with only the word" && fail "no stop for a role without fresh_stop"
+"$B" H kickoff alpha --fresh | grep -q "proceed" || fail "--fresh"
+"$B" H kickoff alpha --task "do the special thing" | grep -q "do the special thing" || fail "--task override"
+"$B" H doctor | grep -q "no drift" || fail "doctor on a fresh workspace"
+sed -i.bak 's/{{fresh_stop}}//' "$W/templates/kickoff.md"; rm "$W/templates/kickoff.md.bak"
+"$B" H doctor | grep -q "lacks placeholders" || fail "doctor should report the drift"
+"$B" alpha brief | grep -q "Now (from live state)" || fail "brief Now section"
 echo "OK: smoke test passed ($W)"

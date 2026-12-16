@@ -13,6 +13,8 @@ Read, in order: `{{root}}/sessions/{{role}}.md`, `{{root}}/CONTEXT.md`, `{{root}
 
 Then: {{task}}
 
+{{fresh_stop}}
+
 Hard rules: only you post; subagents investigate and never run `parley`; evidence (@refs) or c:L on every claim; REJ and DSP need an
 R:<code>; at most 3 ADJ per thread; never wait in the foreground (use `wait` with run_in_background). Do not commit the workspace;
 the facilitator does. Report to the facilitator (message to its session id) when done or blocked, when your sources changed

@@ -19,6 +19,7 @@ Storage (all under the workspace):
 Standard library only.
 """
 import argparse
+import difflib
 import fcntl
 import json
 import os
@@ -68,7 +69,7 @@ DEFAULT_READ_ONLY_DENY = [
 KINDS = ("negotiator", "witness", "implementer", "reviewer", "observer")
 
 # paths, set by setup()
-ROOT = BUS = MSGS = LOCKF = CURS = PHASES = OUT = LEDGER = GLOSS = CFG = SESS = PROTO = CONTEXT = None
+ROOT = BUS = MSGS = LOCKF = CURS = PHASES = OUT = LEDGER = GLOSS = CFG = SESS = PROTO = CONTEXT = REG = None
 
 
 def find_root():
@@ -88,7 +89,7 @@ def bin_path():
 
 
 def setup(root):
-    global ROOT, BUS, MSGS, LOCKF, CURS, PHASES, OUT, LEDGER, GLOSS, CFG, SESS, PROTO, CONTEXT
+    global ROOT, BUS, MSGS, LOCKF, CURS, PHASES, OUT, LEDGER, GLOSS, CFG, SESS, PROTO, CONTEXT, REG
     ROOT = root
     BUS = ROOT / "bus"
     MSGS = BUS / "messages.jsonl"
@@ -102,6 +103,7 @@ def setup(root):
     SESS = ROOT / "sessions"
     PROTO = ROOT / "PROTOCOL.md"
     CONTEXT = ROOT / "CONTEXT.md"
+    REG = BUS / "sessions.json"
 
 
 # ---------------------------------------------------------------- helpers
@@ -244,6 +246,37 @@ def for_me(m, me):
 
 def tnum(t):
     return int(t["id"][1:])
+
+
+# ---------------------------------------------------------------- session registry
+SESSION_STATES = ("starting", "running", "idle", "archived")
+
+
+def registry():
+    return json.loads(REG.read_text()) if REG.exists() else {}
+
+
+def save_registry(reg):
+    ensure()
+    REG.write_text(json.dumps(reg, indent=1, sort_keys=True))
+
+
+def touch_session(who, **kw):
+    """Record facts about a role's session (id, model, state); Parley only stores them, the harness acts."""
+    with locked():
+        reg = registry()
+        e = reg.setdefault(who, {})
+        e.update({k: v for k, v in kw.items() if v})
+        e["at"] = now()
+        save_registry(reg)
+    return e
+
+
+def session_label(who):
+    e = registry().get(who)
+    if not e:
+        return ""
+    return f"{e.get('id', '(no id)')} model={e.get('model', '-')} state={e.get('state', '-')}"
 
 
 # ---------------------------------------------------------------- threads
@@ -482,6 +515,8 @@ def cmd_post(me, a):
     if len(body) > limits()["body_soft"]:
         warn = f"  (long: {len(body)} chars > soft limit {limits()['body_soft']}; recorded as long:true)"
     st = threads(msgs)[tid]
+    if to != "*" and registry().get(to, {}).get("id") and registry()[to].get("state") != "archived":
+        warn += f"\n  nudge: {to} is {session_label(to)} (sessions do not notice bus posts on their own)"
     if lacks_evidence(m):
         warn += "  (warning: no @ref, ev: or c: in this " + v + "; claims need evidence, PROTOCOL hard rule 3)"
     print(f"posted #{mid} {tid} {me}>{to} {v} -> {st['state']}" + (f" ball={st['ball']}" if st["ball"] else "") + warn)
@@ -618,6 +653,13 @@ def cmd_status(me, a):
     counts = {}
     for t in th.values():
         counts[t["state"]] = counts.get(t["state"], 0) + 1
+    reg = registry()
+    if reg:
+        print("sessions:")
+        for who, e in sorted(reg.items()):
+            last = max((m["ts"] for m in msgs if m["from"] == who), default="-")
+            print(f"  {who:<{iw}}{e.get('id', '(no id)'):<44}{e.get('model', '-'):<10}{e.get('state', '-'):<10}"
+                  f"last post {short_ts(last) if last != '-' else '-'}")
     longs = {}
     for m in msgs:
         n, k = longs.get(m["from"], (0, 0))
@@ -737,6 +779,26 @@ def cmd_code(me, a):
     print(f"added `{code}` to GLOSSARY.md")
 
 
+def now_lines(me, msgs):
+    """'Now', built from live state instead of a hand-written paragraph."""
+    th = threads(msgs)
+    out = []
+    for t in sorted((t for t in th.values() if t["ball"] == me), key=tnum):
+        out.append(f"- you hold the ball on {t['id']} ({t['state']}): {t['title']}")
+    h = OUT / me / "handover.md"
+    if h.exists():
+        m = re.search(r"(?ms)^## Next step\s*\n(.*?)(?=^## |\Z)", h.read_text())
+        if m and m.group(1).strip():
+            out.append("- handover, next step: " + " ".join(m.group(1).split())[:300])
+    tf = ROOT / "THREADS.md"
+    if tf.exists():
+        hits = [ln.strip() for ln in tf.read_text().splitlines()
+                if re.search(rf"\b{re.escape(me)}\b", ln) and not ln.lstrip().startswith("|---")]
+        out += ["- THREADS.md: " + ln[:200] for ln in hits[:6]]
+    print("\nNow (from live state):")
+    print("\n".join(out) if out else "- nothing waiting for you; run inbox, then wait")
+
+
 def cmd_brief(me, a):
     p = SESS / f"{me}.md"
     if p.exists():
@@ -750,6 +812,7 @@ def cmd_brief(me, a):
     msgs = load()
     print()
     print(turn_summary(me, msgs))
+    now_lines(me, msgs)
     if continuous():
         print("mode: continuous (no rounds or phases)")
     else:
@@ -932,13 +995,13 @@ def cmd_settings(me, a):
     print(f"# write this to <start folder of {who}>/.claude/settings.local.json (keep it out of git)", file=sys.stderr)
 
 
-def fill(text, who):
+def fill(text, who, task=None):
     d = parts()[who]
     repo = d.get("repo", "")
     repo = "\n".join(f"  {r}" for r in repo) if isinstance(repo, list) else repo
     others = "\n".join(f"  {p} ({x.get('kind', '')}): {x.get('name', '')}" for p, x in parts().items() if p not in (who, "H"))
     rep = {"{{role}}": who, "{{kind}}": d.get("kind", ""), "{{name}}": d.get("name", ""), "{{repo}}": repo,
-           "{{part}}": d.get("role", ""), "{{task}}": d.get("task", "Run `inbox`, handle your turns, then wait."),
+           "{{part}}": d.get("role", ""), "{{task}}": task or d.get("task", "Run `inbox`, handle your turns, then wait."),
            "{{model}}": d.get("model", ""), "{{others}}": others, "{{bin}}": bin_path(),
            "{{root}}": str(ROOT), "{{project}}": cfg().get("project", "")}
     for k, v in rep.items():
@@ -946,13 +1009,115 @@ def fill(text, who):
     return text
 
 
+FRESH_STOP = (
+    "STOP after reading. Read your brief and the files above, post nothing, change nothing, and reply with only the word "
+    "`ready`. Do not start the task until the facilitator messages `proceed`: H uses the pause to switch this session "
+    "to the right model."
+)
+
+
+def stale_task_refs(text):
+    """Thread ids named in a task or brief that are already closed in the log."""
+    th = threads(load())
+    return sorted({t for t in re.findall(r"\bT\d+\b", text or "") if t in th and th[t]["state"] in CLOSED},
+                  key=lambda x: int(x[1:]))
+
+
 def cmd_kickoff(me, a):
     """Print the first prompt to paste into a freshly started role session."""
     who = rid(a.role)
     if who not in parts():
         die(f"unknown role {who}")
+    d = parts()[who]
     p = ROOT / "templates" / "kickoff.md"
-    print(fill(p.read_text(), who).strip())
+    task = a.task or d.get("task")
+    text = fill(p.read_text(), who, a.task).strip()
+    stop = (ROOT / "templates" / "fresh-stop.md")
+    stop = stop.read_text().strip() if stop.exists() else FRESH_STOP
+    if a.fresh or d.get("fresh_stop"):
+        text = text.replace("{{fresh_stop}}", stop) if "{{fresh_stop}}" in text else text + "\n\n" + stop
+    else:
+        text = text.replace("{{fresh_stop}}", "").strip()
+    print(text)
+    stale = stale_task_refs(task)
+    if stale:
+        print(f"parley: warning: the task cites closed threads {', '.join(stale)}; update it or pass --task", file=sys.stderr)
+    if me == "H" and registry().get(who, {}).get("state") in (None, "archived"):
+        touch_session(who, state="starting", model=d.get("model"))
+
+
+def init_fill(text):
+    """What `parley init` does to a scaffold file in this workspace."""
+    rep = {"{{root}}": str(ROOT), "{{bin}}": bin_path(), "{{project}}": cfg().get("project", ""),
+           "{{tool}}": str(TOOL)}
+    for k, v in rep.items():
+        text = text.replace(k, v)
+    return text
+
+
+def cmd_doctor(me, a):
+    """Report drift between this workspace's templates and the scaffold, and stale tasks in parley.json."""
+    problems = 0
+    src = TOOL / "scaffold" / "templates"
+    for f in sorted(src.glob("*.md")):
+        mine = ROOT / "templates" / f.name
+        if not mine.exists():
+            print(f"templates/{f.name}: missing (scaffold has it)")
+            problems += 1
+            continue
+        rendered = init_fill(f.read_text())
+        want = set(re.findall(r"\{\{(\w+)\}\}", rendered))
+        have = set(re.findall(r"\{\{(\w+)\}\}", mine.read_text()))
+        if want - have:
+            print(f"templates/{f.name}: lacks placeholders {', '.join('{{' + x + '}}' for x in sorted(want - have))} "
+                  "that the scaffold version has")
+            problems += 1
+        elif mine.read_text() != rendered:
+            diff = sum(1 for x in difflib.ndiff(rendered.splitlines(), mine.read_text().splitlines()) if x[0] in "+-")
+            print(f"templates/{f.name}: differs from the scaffold in {diff} line(s) (check it is on purpose)")
+    for who, d in parts().items():
+        if who != "H" and not (SESS / f"{who}.md").exists():
+            print(f"sessions/{who}.md: missing; `parley H role brief {who}`")
+            problems += 1
+        stale = stale_task_refs(d.get("task", ""))
+        if stale:
+            print(f"parley.json task of {who} cites closed threads {', '.join(stale)}")
+            problems += 1
+    text = PROTO.read_text() if PROTO.exists() else ""
+    if "CHEATSHEET:BEGIN" not in text:
+        print("PROTOCOL.md: no CHEATSHEET markers; `brief` cannot print the cheat sheet")
+        problems += 1
+    print("doctor: " + (f"{problems} problem(s)" if problems else "no drift found"))
+
+
+def cmd_session(me, a):
+    """Store or show which harness session plays a role (id, model, state)."""
+    if me != "H":
+        die("only H (or the facilitator, acting as H) may record sessions")
+    if not a.role:
+        for who, e in sorted(registry().items()):
+            print(f"{who:<12}{session_label(who)}  (as of {short_ts(e.get('at', ''))})")
+        if not registry():
+            print("(no sessions recorded; `parley H session <role> --id local_... --model M --state running`)")
+        return
+    who = a.role if a.role == "facilitator" else rid(a.role)
+    if who != "facilitator" and who not in parts():
+        die(f"unknown role {who}; one of {', '.join(parts())} or facilitator")
+    if a.state and a.state not in SESSION_STATES:
+        die(f"--state is one of {', '.join(SESSION_STATES)}")
+    e = touch_session(who, id=a.id, model=a.model, state=a.state)
+    print(f"{who}: {session_label(who)}")
+
+
+def cmd_whoami(me, a):
+    d = parts()[me]
+    print(f"you are {me} ({d.get('kind', '')}): {d.get('name', '')}")
+    print(f"part: {d.get('role', '')}")
+    f = registry().get("facilitator", {})
+    print(f"facilitator: {f.get('id') or '(not recorded; INF --to H starting `facilitator:`)'}")
+    e = registry().get(me, {})
+    if e:
+        print(f"your session: {session_label(me)}")
 
 
 def copy_ignore(_dir, names):
@@ -1155,7 +1320,10 @@ def cmd_help(me=None, a=None):
         ("roles", "print the roles table for CONTEXT.md"),
         ("role add ID --kind K [--name N] [--repo P]... | role brief ID", "add a participant and its brief / rewrite a brief"),
         ("settings ROLE", "print the .claude/settings.local.json snippet for that role's start folder"),
-        ("kickoff ROLE", "print the first prompt for a fresh session of that role"),
+        ("session [ROLE --id local_... --model M --state S]", "record / list which harness session plays each role (state: starting|running|idle|archived)"),
+        ("whoami", "your role, part and the facilitator's session id"),
+        ("kickoff ROLE [--fresh] [--task TEXT]", "print the first prompt; --fresh adds the stop-and-wait paragraph, --task overrides the stored task"),
+        ("doctor", "report drift between workspace templates and the scaffold, and stale tasks"),
         ("archive LABEL", "snapshot documents, bus and output to archive/LABEL before consolidating"),
         ("round [N] [--force]", "start a new round: reset phases, keep threads, archive deliverables (continuous mode: --force)"),
         ("reset --yes", "archive bus and output, start over"),
@@ -1254,6 +1422,15 @@ def main():
     p.add_argument("role")
     p = sp.add_parser("kickoff")
     p.add_argument("role")
+    p.add_argument("--fresh", action="store_true", help="append the stop-and-wait paragraph (reply `ready`, wait for `proceed`)")
+    p.add_argument("--task", help="override the stored task for this kickoff only")
+    sp.add_parser("doctor")
+    p = sp.add_parser("session")
+    p.add_argument("role", nargs="?")
+    p.add_argument("--id")
+    p.add_argument("--model")
+    p.add_argument("--state")
+    sp.add_parser("whoami")
     p = sp.add_parser("archive")
     p.add_argument("label")
     p = sp.add_parser("role")
@@ -1276,7 +1453,7 @@ def main():
         "post": cmd_post, "measure": cmd_measure, "inbox": cmd_inbox, "wait": cmd_wait, "threads": cmd_threads,
         "thread": cmd_thread, "log": cmd_log, "status": cmd_status, "phase": cmd_phase,
         "doc": cmd_doc, "code": cmd_code, "brief": cmd_brief, "compile": cmd_compile, "summary": cmd_summary,
-        "roles": cmd_roles, "settings": cmd_settings, "kickoff": cmd_kickoff, "archive": cmd_archive,
+        "roles": cmd_roles, "session": cmd_session, "doctor": cmd_doctor, "whoami": cmd_whoami, "settings": cmd_settings, "kickoff": cmd_kickoff, "archive": cmd_archive,
         "role": cmd_role, "reset": cmd_reset, "round": cmd_round, "help": lambda me, a: cmd_help(),
         "glossary": cmd_glossary, "tool": cmd_tool, "template": cmd_template,
         "ledger": lambda me, a: (write_ledger(), print(f"wrote {LEDGER}")),
