@@ -29,7 +29,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent.parent  # the parley repository (scaffold/, packs/)
@@ -48,9 +48,11 @@ VERBS = {
     "RUL": "human ruling (H only) -> ruled",
     "INF": "information / finding; no reply needed (may open a thread)",
     "PING": "nudge the party who holds the ball",
+    "CLS": "administrative close of a thread (H only; use `parley H close T<n> reason`)",
 }
 OPENERS = {"Q", "REQ", "INF"}
-CLOSED = {"agreed", "declined", "withdrawn", "ruled", "answered", "info"}
+SETTLED = ("agreed", "ruled", "declined", "withdrawn", "answered", "info", "closed")
+CLOSED = {"agreed", "declined", "withdrawn", "ruled", "answered", "info", "closed"}
 
 DEFAULT_PHASES = [
     {"id": "P0", "name": "orient", "exit": ["inf"]},
@@ -241,6 +243,8 @@ def phases():
 
 
 def for_me(m, me):
+    if m["v"] == "CLS":
+        return False  # bookkeeping, not news for the roles
     return m["from"] != me and (m["to"] == me or m["to"] == "*" or (me == "H" and m["v"] == "DSP"))
 
 
@@ -320,6 +324,8 @@ def threads(msgs):
             s.update(state="disputed", ball="H")
         elif v == "RUL":
             s.update(state="ruled", ball=None, ruling=m["body"])
+        elif v == "CLS":
+            s.update(state="closed", ball=None, closed_by=m["body"])
         elif v == "INF":
             if s["state"] is None:
                 s["state"] = "info"
@@ -347,6 +353,8 @@ def validate(me, v, t, body, force, long_ok=False):
         return f"unknown verb {v}; one of {', '.join(VERBS)}"
     if v == "RUL" and me != "H":
         return "only H may RUL"
+    if v == "CLS" and (me != "H" or t is None):
+        return "only H closes a thread administratively, with `parley H close T<n> reason`"
     if v in ("REJ", "DSP") and not re.search(r"\bR:[A-Z]+", body):
         return f"{v} needs a reason code, e.g. R:NOEV (see GLOSSARY.md)"
     if len(body) > lim["body_hard"] and not force:
@@ -406,17 +414,18 @@ def phase_line(ph):
     return ", ".join(f"{k}:{'+'.join(sorted(v))}" for k, v in sorted(ph.items()))
 
 
-def write_ledger(msgs=None):
+def write_ledger(msgs=None, full=None):
     msgs = load() if msgs is None else msgs
+    full = (cfg().get("ledger", "compact") == "full") if full is None else full
     th = threads(msgs)
     byid = {m["id"]: m for m in msgs}
     order = ["disputed", "open", "countered", "rejected", "asked", "agreed", "ruled", "declined",
-             "withdrawn", "answered", "info"]
+             "withdrawn", "answered", "info", "closed"]
     title = {
         "disputed": "Disputed (waiting for H)", "open": "Open requests", "countered": "Countered",
         "rejected": "Rejected, waiting for requester", "asked": "Open questions", "agreed": "Agreed",
         "ruled": "Ruled by H", "declined": "Declined (rejection accepted)", "withdrawn": "Withdrawn",
-        "answered": "Answered questions", "info": "Info",
+        "answered": "Answered questions", "info": "Info", "closed": "Closed administratively",
     }
     lines = [
         "# LEDGER",
@@ -432,9 +441,23 @@ def write_ledger(msgs=None):
         for p, d in sorted(ph.items()):
             lines.append(f"- {p}: " + ", ".join(f"{k} done {short_ts(v)}" for k, v in sorted(d.items())))
         lines.append("")
+    recent_cut = (datetime.now() - timedelta(days=cfg().get("ledger_days", 3))).strftime("%Y-%m-%dT%H:%M:%S")
     for st in order:
         group = [t for t in th.values() if t["state"] == st]
         if not group:
+            continue
+        if not full and st in SETTLED:
+            lines += [f"## {title[st]} ({len(group)})", ""]
+            for t in sorted(group, key=tnum):
+                if st in ("agreed", "ruled", "closed") or t["last"] >= recent_cut:
+                    body = ((t["ruling"] if st == "ruled" else t["terms"] or t.get("closed_by")) or "").strip()
+                    first = body.splitlines()[0][:140] if body else ""
+                    lines.append(f"- {t['id']} {t['opener']}>{t['peer']} {t['title'][:60]}" + (f" => {first}" if first else ""))
+            if st not in ("agreed", "ruled", "closed"):
+                ids = ", ".join(t["id"] for t in sorted(group, key=tnum))
+                lines.append(f"- (older ones, not listed: {ids if len(ids) < 300 else str(len(group)) + ' threads'}; "
+                             "`parley H thread T<n>` or `parley H ledger --full`)")
+            lines.append("")
             continue
         lines += [f"## {title[st]} ({len(group)})", ""]
         for t in sorted(group, key=tnum):
@@ -591,6 +614,36 @@ def cmd_wait(me, a):
         time.sleep(a.interval)
 
 
+def cmd_ledger(me, a):
+    if a.full:
+        write_ledger(full=True)
+        print(LEDGER.read_text())
+        write_ledger()
+        return
+    write_ledger()
+    print(f"wrote {LEDGER}")
+
+
+def cmd_close(me, a):
+    if me != "H":
+        die("only H (or the facilitator, acting as H) may close a thread administratively")
+    tid = a.id.upper() if a.id.upper().startswith("T") else "T" + a.id
+    with locked():
+        msgs = load()
+        th = threads(msgs)
+        if tid not in th:
+            die(f"no thread {tid}")
+        if th[tid]["state"] in CLOSED:
+            die(f"{tid} is already {th[tid]['state']}")
+        mid = msgs[-1]["id"] + 1
+        m = {"id": mid, "ts": now(), "th": tid, "from": "H", "to": "*", "v": "CLS", "body": " ".join(a.reason)}
+        with open(MSGS, "a") as fh:
+            fh.write(json.dumps(m, ensure_ascii=False) + "\n")
+        msgs.append(m)
+        write_ledger(msgs)
+    print(f"closed {tid} (#{mid}): {m['body']}")
+
+
 def cmd_threads(me, a):
     th = threads(load())
     rows = sorted(th.values(), key=tnum)
@@ -598,12 +651,18 @@ def cmd_threads(me, a):
         rows = [t for t in rows if t["ball"] == me]
     elif a.open:
         rows = [t for t in rows if t["state"] not in CLOSED]
-    elif not a.all:
+    elif not a.all and a.stale is None:
         rows = [t for t in rows if me in (t["opener"], t["peer"], t["ball"]) or t["peer"] == "*"]
     if a.state:
         rows = [t for t in rows if t["state"] == a.state]
+    if a.stale is not None:
+        cut = (datetime.now() - timedelta(days=a.stale)).strftime("%Y-%m-%dT%H:%M:%S")
+        rows = [t for t in rows if t["state"] not in CLOSED and t["last"] < cut]
+    if a.json:
+        print(json.dumps([dict({k: v for k, v in t.items() if k != "msgs"}, msgs=len(t["msgs"])) for t in rows], indent=1))
+        return
     for t in rows:
-        print(fmt_thread_row(t))
+        print(fmt_thread_row(t) + (f"  (quiet since {short_ts(t['last'])})" if a.stale is not None else ""))
     if not rows:
         print("(no threads)")
 
@@ -653,6 +712,13 @@ def cmd_status(me, a):
     counts = {}
     for t in th.values():
         counts[t["state"]] = counts.get(t["state"], 0) + 1
+    held = {}
+    for t in th.values():
+        if t["ball"] and (t["ball"] not in held or t["last"] < held[t["ball"]]["last"]):
+            held[t["ball"]] = t
+    if held:
+        print("oldest ball per role: " + ", ".join(
+            f"{p} {t['id']} (quiet since {short_ts(t['last'])})" for p, t in sorted(held.items())))
     reg = registry()
     if reg:
         print("sessions:")
@@ -964,6 +1030,17 @@ def cmd_summary(me, a):
             out.append(f"- [{t['id']}] {t['title'][:70]}: {body.splitlines()[0][:120] if body else ''}" if body else f"- [{t['id']}] {t['title']}")
     out += ["", "## C. Everything else", "",
             "Settled history lives in the log (`bus/messages.jsonl`, `LEDGER.md`) and `archive/`; do not reread it unless a thread above points there."]
+    if a.write:
+        tf = ROOT / "THREADS.md"
+        block = "<!-- AUTO:BEGIN -->\n" + "\n".join(out[2:]) + "\n<!-- AUTO:END -->"
+        text = tf.read_text() if tf.exists() else "# THREADS: where the negotiation stands\n\n"
+        if "<!-- AUTO:BEGIN -->" in text:
+            text = re.sub(r"<!-- AUTO:BEGIN -->.*?<!-- AUTO:END -->", lambda _m: block, text, flags=re.S)
+        else:
+            text = text.rstrip() + "\n\n" + block + "\n"
+        tf.write_text(text)
+        print(f"wrote the generated region of {tf} (hand-written parts untouched)")
+        return
     print("\n".join(out))
 
 
@@ -1303,7 +1380,10 @@ def cmd_help(me=None, a=None):
         ("post VERB [-t T] [--to X] [--re N] [--long] [BODY|-]", "send; BODY '-' or omitted reads stdin; over the soft limit needs --long"),
         ("measure < text", "count a body the way post does"),
         ("threads [--mine|--open|--all] [--state S]", "list threads (default: ones you are in)"),
+        ("threads --stale DAYS | --json", "open threads quiet for more than DAYS / machine-readable"),
         ("thread T", "full history of one thread"),
+        ("close T reason (H)", "administrative close recorded in the log"),
+        ("ledger [--full]", "regenerate the compact LEDGER.md / print the full one"),
         ("log [--since N] [--follow] [--short]", "the raw log (H: --follow to watch live)"),
         ("status", "who is unread / holding the ball / phase progress"),
         ("phase P done [--force]", "close a phase for yourself (checks its exit criteria)"),
@@ -1313,10 +1393,9 @@ def cmd_help(me=None, a=None):
         ("glossary [SECTION]", "print GLOSSARY.md, or the sections whose title matches"),
         ("template KIND", "print the template for a deliverable"),
         ("tool [NAME] [--force]", "run a configured shared command once for everyone (credential refresh etc.)"),
-        ("ledger", "regenerate LEDGER.md"),
         ("-- for H and the facilitator --", ""),
         ("compile", "build output/FOR-HUMAN-REVIEW.md"),
-        ("summary", "print a THREADS.md draft from the log"),
+        ("summary [--write]", "print a THREADS.md draft from the log, or fill its AUTO region"),
         ("roles", "print the roles table for CONTEXT.md"),
         ("role add ID --kind K [--name N] [--repo P]... | role brief ID", "add a participant and its brief / rewrite a brief"),
         ("settings ROLE", "print the .claude/settings.local.json snippet for that role's start folder"),
@@ -1380,6 +1459,8 @@ def main():
     g.add_argument("--open", action="store_true")
     g.add_argument("--all", action="store_true")
     p.add_argument("--state")
+    p.add_argument("--stale", type=float, metavar="DAYS", help="only open threads quiet for more than DAYS (implies --all unless combined)")
+    p.add_argument("--json", action="store_true")
 
     p = sp.add_parser("thread")
     p.add_argument("id")
@@ -1414,9 +1495,14 @@ def main():
     p.add_argument("section", nargs="?")
     p = sp.add_parser("template")
     p.add_argument("kind")
-    sp.add_parser("ledger")
+    p = sp.add_parser("ledger")
+    p.add_argument("--full", action="store_true", help="print the complete ledger to stdout instead of writing the compact one")
+    p = sp.add_parser("close")
+    p.add_argument("id")
+    p.add_argument("reason", nargs="+")
     sp.add_parser("compile")
-    sp.add_parser("summary")
+    p = sp.add_parser("summary")
+    p.add_argument("--write", action="store_true", help="fill the AUTO region of THREADS.md, keep the hand-written rest")
     sp.add_parser("roles")
     p = sp.add_parser("settings")
     p.add_argument("role")
@@ -1456,7 +1542,7 @@ def main():
         "roles": cmd_roles, "session": cmd_session, "doctor": cmd_doctor, "whoami": cmd_whoami, "settings": cmd_settings, "kickoff": cmd_kickoff, "archive": cmd_archive,
         "role": cmd_role, "reset": cmd_reset, "round": cmd_round, "help": lambda me, a: cmd_help(),
         "glossary": cmd_glossary, "tool": cmd_tool, "template": cmd_template,
-        "ledger": lambda me, a: (write_ledger(), print(f"wrote {LEDGER}")),
+        "ledger": cmd_ledger, "close": cmd_close,
     }[a.cmd]
     fn(me, a)
 
