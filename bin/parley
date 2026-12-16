@@ -294,7 +294,7 @@ def frozen():
     return bool(after and negs and all(p in phases().get(after, {}) for p in negs))
 
 
-def validate(me, v, t, body, force):
+def validate(me, v, t, body, force, long_ok=False):
     """Return an error string, or None when the move is legal."""
     lim = limits()
     if v not in VERBS:
@@ -305,6 +305,10 @@ def validate(me, v, t, body, force):
         return f"{v} needs a reason code, e.g. R:NOEV (see GLOSSARY.md)"
     if len(body) > lim["body_hard"] and not force:
         return f"body is {len(body)} chars (hard limit {lim['body_hard']}); split it or compress, or --force"
+    if len(body) > lim["body_soft"] and not (force or long_ok) and lim.get("soft_enforce", True) and me != "H":
+        first = body[lim["body_soft"]:][:80].replace("\n", " ")
+        return (f"body is {len(body)} chars (soft limit {lim['body_soft']}); starts to overrun at: \"{first}\". "
+                "Compress (DSL, refs instead of quotes), or --long if it cannot be shorter")
     if t is None:
         if v not in OPENERS:
             return f"{v} needs -t <thread>; only {'/'.join(sorted(OPENERS))} open a thread"
@@ -434,7 +438,7 @@ def cmd_post(me, a):
             if tid not in th:
                 die(f"no thread {tid}")
             t = th[tid]
-        err = validate(me, v, t, body, a.force)
+        err = validate(me, v, t, body, a.force, a.long)
         if err:
             die(err)
         if t is None:
@@ -453,6 +457,8 @@ def cmd_post(me, a):
         m = {"id": mid, "ts": now(), "th": tid, "from": me, "to": to, "v": v, "body": body}
         if a.re:
             m["re"] = a.re
+        if len(body) > limits()["body_soft"]:
+            m["long"] = True
         with open(MSGS, "a") as fh:
             fh.write(json.dumps(m, ensure_ascii=False) + "\n")
         msgs.append(m)
@@ -460,7 +466,7 @@ def cmd_post(me, a):
     touch_seen(me)
     warn = ""
     if len(body) > limits()["body_soft"]:
-        warn = f"  (warning: {len(body)} chars > soft limit {limits()['body_soft']}; compress next time)"
+        warn = f"  (long: {len(body)} chars > soft limit {limits()['body_soft']}; recorded as long:true)"
     st = threads(msgs)[tid]
     print(f"posted #{mid} {tid} {me}>{to} {v} -> {st['state']}" + (f" ball={st['ball']}" if st["ball"] else "") + warn)
 
@@ -471,6 +477,15 @@ def turn_summary(me, msgs):
     if mine:
         return "your turn: " + ", ".join(f"{t['id']}({t['state']})" for t in sorted(mine, key=tnum))
     return "your turn: nothing"
+
+
+def cmd_measure(me, a):
+    """Count a body the way `post` does (characters, not bytes, stripped), so roles do not guess with wc."""
+    body = sys.stdin.read().strip()
+    lim = limits()
+    n = len(body)
+    verdict = "ok" if n <= lim["body_soft"] else ("over soft limit (needs --long)" if n <= lim["body_hard"] else "over hard limit")
+    print(f"{n} chars (soft {lim['body_soft']}, hard {lim['body_hard']}): {verdict}")
 
 
 def cmd_inbox(me, a):
@@ -587,6 +602,11 @@ def cmd_status(me, a):
     counts = {}
     for t in th.values():
         counts[t["state"]] = counts.get(t["state"], 0) + 1
+    longs = {}
+    for m in msgs:
+        n, k = longs.get(m["from"], (0, 0))
+        longs[m["from"]] = (n + 1, k + (1 if len(m["body"]) > limits()["body_soft"] else 0))
+    print("long messages (over soft limit): " + (", ".join(f"{p} {k}/{n}" for p, (n, k) in sorted(longs.items()) if k) or "none"))
     print("thread states: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "-"))
     if frozen():
         print(f"FROZEN: all negotiators closed {cfg().get('freeze_after', 'P1')}; new REQs are refused")
@@ -1086,7 +1106,8 @@ def cmd_help(me=None, a=None):
         ("brief", "print your role brief, CONTEXT, the protocol cheat sheet and your open turns"),
         ("inbox [--peek] [--short]", "show unread messages for you, then mark them read"),
         ("wait [--timeout S] [--any] [--until Pn]", "block until a message, a phase change, or (--until) all negotiators closed Pn"),
-        ("post VERB [-t T] [--to X] [--re N] [BODY|-]", "send; BODY '-' or omitted reads stdin"),
+        ("post VERB [-t T] [--to X] [--re N] [--long] [BODY|-]", "send; BODY '-' or omitted reads stdin; over the soft limit needs --long"),
+        ("measure < text", "count a body the way post does"),
         ("threads [--mine|--open|--all] [--state S]", "list threads (default: ones you are in)"),
         ("thread T", "full history of one thread"),
         ("log [--since N] [--follow] [--short]", "the raw log (H: --follow to watch live)"),
@@ -1142,6 +1163,9 @@ def main():
     p.add_argument("--to")
     p.add_argument("--re", type=int)
     p.add_argument("--force", action="store_true")
+    p.add_argument("--long", action="store_true", help="allow a body over the soft limit (recorded as long:true)")
+
+    p = sp.add_parser("measure")
 
     p = sp.add_parser("inbox")
     p.add_argument("--peek", action="store_true")
@@ -1219,7 +1243,7 @@ def main():
 
     a = ap.parse_args(argv[1:])
     fn = {
-        "post": cmd_post, "inbox": cmd_inbox, "wait": cmd_wait, "threads": cmd_threads,
+        "post": cmd_post, "measure": cmd_measure, "inbox": cmd_inbox, "wait": cmd_wait, "threads": cmd_threads,
         "thread": cmd_thread, "log": cmd_log, "status": cmd_status, "phase": cmd_phase,
         "doc": cmd_doc, "code": cmd_code, "brief": cmd_brief, "compile": cmd_compile, "summary": cmd_summary,
         "roles": cmd_roles, "settings": cmd_settings, "kickoff": cmd_kickoff, "archive": cmd_archive,

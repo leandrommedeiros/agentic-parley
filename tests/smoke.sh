@@ -88,4 +88,11 @@ json.dump(c,open(p,"w"))
 EOT
 "$B" alpha tool login | grep -q "done" || fail "tool run"
 "$B" beta tool login | grep -q "not running again" || fail "tool cooldown"
+# soft body limit: refused over 700 chars unless --long; measure counts like post
+LONG="$(python3 -c "print('x' * 800)")"
+expect_fail "$B" alpha post INF --to beta "$LONG"
+"$B" alpha post INF --to beta --long "$LONG" | grep -q "long:true" || fail "--long should post and say so"
+echo "$LONG" | "$B" alpha measure | grep -q "800 chars" || fail "measure"
+"$B" H post INF --to alpha "$LONG" >/dev/null || fail "H is exempt from the soft limit"
+"$B" H status | grep -q "long messages" || fail "status should show long share"
 echo "OK: smoke test passed ($W)"

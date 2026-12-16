@@ -50,7 +50,7 @@
     }
   },
   "aliases": {},
-  "limits": { "body_soft": 700, "body_hard": 1600, "max_adj": 3 },
+  "limits": { "body_soft": 700, "body_hard": 1600, "max_adj": 3, "soft_enforce": true },
   "review_pairs": { "alpha": "beta", "beta": "alpha", "rev": "ALL" },
   "freeze_after": "P1",
   "phases": [
