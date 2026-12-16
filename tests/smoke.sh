@@ -143,4 +143,28 @@ expect_fail "$B" alpha close "$TQ" "nope"
 "$B" H summary --write | grep -q wrote || fail "summary --write"
 grep -q "AUTO:BEGIN" "$W/THREADS.md" || fail "THREADS.md region"
 echo "KEEP-ME" >> "$W/THREADS.md"; "$B" H summary --write >/dev/null; grep -q KEEP-ME "$W/THREADS.md" || fail "hand-written text kept"
+# doc put --file, diff, patch, lint
+printf '# Plan\n\n## One\nfirst\n\n## Two\nsecond\n' > "$W/p.md"
+"$B" beta doc put implementation-plan --file "$W/p.md" >/dev/null || fail "doc put --file"
+printf '# Plan\n\n## One\nfirst\n\n## Two\nsecond, see T4 and REQ abc1234ef\n' | "$B" beta doc put implementation-plan 2>&1 | grep -q "lint: thread id" || fail "plan lint"
+"$B" beta doc diff implementation-plan | grep -q "^+.*second, see" || fail "doc diff"
+printf 'changed two\n' | "$B" beta doc patch implementation-plan --section "Two" --force >/dev/null || fail "doc patch"
+"$B" beta doc get implementation-plan | grep -q "changed two" || fail "patch content"
+"$B" beta doc get implementation-plan | grep -q "first" || fail "patch kept other sections"
+expect_fail "$B" beta doc patch implementation-plan --section "Nope" --file "$W/p.md"
+# handover and retire
+"$B" H handover alpha | grep -q "doc put handover" || fail "handover prompt"
+expect_fail "$B" alpha handover alpha
+expect_fail "$B" H retire alpha                  # posted, no handover yet
+printf '# Handover: alpha\n\n## Where things stand\nx\n' | "$B" alpha doc put handover 2>&1 | grep -q "missing template headings" || fail "handover lint"
+"$B" alpha doc get handover | grep -q "Written at bus message" || fail "handover stamp"
+printf '# Handover: alpha\n\n## Where things stand\nx\n' | "$B" alpha doc put handover >/dev/null 2>&1
+[ "$("$B" alpha doc get handover | grep -c 'Written at bus message')" = 1 ] || fail "stamp must not stack"
+"$B" H retire alpha --force | grep -q "commit message: Retire session alpha" || fail "retire"
+"$B" H session | grep -q "alpha.*archived" || fail "retire records archived"
+"$B" H retire rev --remove | grep -q "removed from parley.json" || fail "retire --remove"
+[ -f "$W/archive/retired/rev-$(date +%Y%m%d)/brief.md" ] || fail "brief moved to archive"
+[ -f "$W/sessions/rev.md" ] && fail "brief should be gone"
+"$B" H roles | grep -q '`rev`' && fail "rev should be gone from roles"
+expect_fail "$B" H post INF --to rev "gone"
 echo "OK: smoke test passed ($W)"

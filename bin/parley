@@ -789,23 +789,116 @@ def review_name(who):
     return f"review-of-{peer}.md" if peer else None
 
 
+def doc_name(who, kind):
+    if kind == "review":
+        name = review_name(who)
+        if not name:
+            die(f"{who} has no review pair in parley.json (review_pairs)")
+        return name
+    return f"{kind}.md"
+
+
+PLAN_PATTERNS = [
+    (r"\bT\d+\b", "thread id"), (r"\bR\d+\b", "rule id"), (r"\bG\d+\b", "agreement id"), (r"#\d+\b", "message number"),
+    (r"\b(?:REQ|ACC|ADJ|REJ|DSP|RUL)\b", "bus verb"), (r"\b[0-9a-f]{7,40}\b", "commit hash"),
+]
+
+
+def lint_doc(me, kind, text):
+    """Warnings for a deliverable; never blocks (put --force skips them)."""
+    out = []
+    if kind == "implementation-plan":
+        names = [p for p in parts() if len(p) > 2]
+        for pat, what in PLAN_PATTERNS:
+            hits = sorted({m.group(0) for m in re.finditer(pat, text)})
+            if what == "commit hash":
+                hits = [h for h in hits if re.search(r"\d", h) and re.search(r"[a-f]", h)]
+            if hits:
+                out.append(f"{what} in an implementation plan (R10): {', '.join(hits[:6])}")
+        hit = [n for n in names if re.search(rf"\b{re.escape(n)}\b", text)]
+        if hit:
+            out.append(f"role ids in an implementation plan (R10): {', '.join(hit[:6])}")
+        if re.search(r"(?im)^#+\s*ways of working", text):
+            out.append("a 'ways of working' section (R10 forbids it)")
+    if kind == "handover":
+        tpl = ROOT / "templates" / "handover.md"
+        if tpl.exists():
+            heads = re.findall(r"(?m)^## .+$", tpl.read_text())
+            missing = [h for h in heads if h not in text]
+            if missing:
+                out.append("missing template headings: " + "; ".join(h[3:] for h in missing))
+        cap = limits().get("handover_max", 6000)
+        if len(text) > cap:
+            out.append(f"handover is {len(text)} chars (limit {cap}); point to files instead of copying them")
+    return out
+
+
+def git_heads(who):
+    d = parts()[who]
+    repos = d.get("repo", [])
+    repos = [repos] if isinstance(repos, str) else repos
+    heads = []
+    for r in repos:
+        if r.startswith("/") and Path(r).is_dir():
+            try:
+                h = subprocess.run(["git", "-C", r, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=10)
+            except Exception:
+                continue
+            if h.returncode == 0:
+                heads.append(f"{Path(r).name}@{h.stdout.strip()}")
+    return heads
+
+
+HANDOVER_FOOT = re.compile(r"\n*_Written at bus message #\d+[^\n]*_\s*\Z")
+
+
+def stamp_handover(me, text):
+    text = HANDOVER_FOOT.sub("", text).rstrip()
+    msgs = load()
+    heads = ", ".join(git_heads(me)) or "none recorded"
+    return f"{text}\n\n_Written at bus message #{msgs[-1]['id'] if msgs else 0}, {now()[:16]}; repository heads: {heads}_\n"
+
+
+def section_bounds(text, heading):
+    m = re.search(rf"(?m)^(#+)\s+{re.escape(heading.lstrip('# ').strip())}\s*$", text)
+    if not m:
+        return None
+    level = len(m.group(1))
+    nxt = re.search(rf"(?m)^#{{1,{level}}}\s", text[m.end():])
+    return m.start(), (m.end() + nxt.start()) if nxt else len(text)
+
+
 def cmd_doc(me, a):
     kind = a.kind
     if kind not in doc_kinds():
         die(f"kind is one of {', '.join(doc_kinds())}")
-    if a.action == "put":
-        text = sys.stdin.read()
-        if not text.strip():
-            die("empty document on stdin")
-        if kind == "review":
-            name = review_name(me)
-            if not name:
-                die(f"{me} has no review pair in parley.json (review_pairs)")
-        else:
-            name = f"{kind}.md"
+    who = rid(a.who or me)
+    if a.action in ("put", "patch"):
+        name = doc_name(me, kind)
         d = OUT / me
-        d.mkdir(parents=True, exist_ok=True)
         p = d / name
+        text = Path(a.file).read_text() if a.file else sys.stdin.read()
+        if not text.strip():
+            die("empty document (give --file PATH or text on stdin)")
+        if a.action == "patch":
+            if not a.section:
+                die("patch needs --section \"<heading>\"")
+            if not p.exists():
+                die(f"{p} does not exist yet; use put first")
+            old = p.read_text()
+            sb = section_bounds(old, a.section)
+            if not sb:
+                die(f"no section '{a.section}' in {name}")
+            head = old[sb[0]:].splitlines()[0]
+            new_sec = text if text.lstrip().startswith("#") else head + "\n" + text.strip("\n") + "\n"
+            text = old[:sb[0]] + new_sec.rstrip("\n") + "\n\n" + old[sb[1]:].lstrip("\n")
+            text = text.rstrip("\n") + "\n"
+        if kind == "handover":
+            text = stamp_handover(me, text)
+        if not a.force:
+            for w in lint_doc(me, kind, text):
+                print(f"lint: {w}", file=sys.stderr)
+        d.mkdir(parents=True, exist_ok=True)
         with locked():
             if p.exists():
                 hist = d / ".history"
@@ -813,15 +906,20 @@ def cmd_doc(me, a):
                 shutil.copy(p, hist / f"{p.stem}.{datetime.now().strftime('%Y%m%d-%H%M%S')}.md")
             p.write_text(text)
         print(f"wrote {p} ({len(text)} chars)")
-    else:
-        who = rid(a.who or me)
-        name = review_name(who) if kind == "review" else f"{kind}.md"
-        if not name:
-            die(f"{who} has no review pair")
-        p = OUT / who / name
-        if not p.exists():
-            die(f"{p} does not exist yet")
-        print(p.read_text())
+        return
+    name = doc_name(who, kind) if kind == "review" or a.action == "get" else f"{kind}.md"
+    p = OUT / who / name
+    if not p.exists():
+        die(f"{p} does not exist yet")
+    if a.action == "diff":
+        hist = sorted((OUT / who / ".history").glob(f"{p.stem}.*.md")) if (OUT / who / ".history").exists() else []
+        if not hist:
+            die(f"no earlier version of {name} in .history/")
+        diff = list(difflib.unified_diff(hist[-1].read_text().splitlines(), p.read_text().splitlines(),
+                                         f"{hist[-1].name} (previous)", f"{name} (current)", lineterm=""))
+        print("\n".join(diff) if diff else "(no difference from the previous version)")
+        return
+    print(p.read_text())
 
 
 def cmd_code(me, a):
@@ -1197,6 +1295,67 @@ def cmd_whoami(me, a):
         print(f"your session: {session_label(me)}")
 
 
+def cmd_handover(me, a):
+    """Print the prompt that asks a role for its handover (H asks; nobody writes one unasked)."""
+    if me != "H":
+        die("only H (or the facilitator, acting as H) may request a handover")
+    who = rid(a.role)
+    if who not in parts() or who == "H":
+        die(f"unknown role {who}")
+    print(f"""Write your handover now. H asked for it.
+1. Run `{bin_path()} {who} template handover` and fill it in: short, points to files and thread ids instead of copying
+   them, lists the decisions that are not written down elsewhere, and ends with the next step for whoever takes over.
+2. Save it with `{bin_path()} {who} doc put handover` (text on stdin or --file PATH); do not write the file directly.
+   `doc put` appends the bus message id and the head of each repository, so a reader can see how old the facts are.
+3. Fix any `lint:` warning it prints, then reply with one line: done, plus anything the facilitator must check.
+Do not start new work after that; the facilitator checks the file, commits it and archives this session.""")
+
+
+def cmd_retire(me, a):
+    """Check the handover, mark the session archived, print the commit message; --remove also drops the role."""
+    if me != "H":
+        die("only H (or the facilitator, acting as H) may retire a role")
+    who = rid(a.role)
+    if who not in parts() or who == "H":
+        die(f"unknown role {who}")
+    msgs = load()
+    mine = [m for m in msgs if m["from"] == who]
+    held = [t["id"] for t in threads(msgs).values() if t["ball"] == who]
+    if held and not a.force:
+        die(f"{who} holds the ball on {', '.join(held)}; hand those over or `parley H close` them (or --force)")
+    note = ""
+    if not a.no_handover and mine:
+        h = OUT / who / "handover.md"
+        last = mine[-1]["ts"]
+        if not h.exists() or datetime.fromtimestamp(h.stat().st_mtime).strftime("%Y-%m-%dT%H:%M:%S") < last:
+            die(f"{who} posted at {last} but has no handover written after that; ask for one "
+                f"(`parley H handover {who}`), or pass --no-handover")
+        note = "handover written, "
+    touch_session(who, state="archived")
+    if not a.remove:
+        print(f"{who}: session recorded as archived; archive it in the app too.")
+        print(f"commit message: Retire session {who}: {note}session archived")
+        return
+    stamp = datetime.now().strftime("%Y%m%d")
+    dest = ROOT / "archive" / "retired" / f"{who}-{stamp}"
+    dest.mkdir(parents=True, exist_ok=True)
+    if (SESS / f"{who}.md").exists():
+        shutil.move(str(SESS / f"{who}.md"), str(dest / "brief.md"))
+    if (OUT / who).exists():
+        shutil.move(str(OUT / who), str(dest / "output"))
+    c = cfg()
+    c["participants"].pop(who, None)
+    pairs = c.get("review_pairs", {})
+    c["review_pairs"] = {k: v for k, v in pairs.items() if k != who and v != who}
+    c["aliases"] = {k: v for k, v in c.get("aliases", {}).items() if v != who}
+    CFG.write_text(json.dumps(c, indent=2) + "\n")
+    write_ledger()
+    print(f"{who}: brief and output moved to {dest.relative_to(ROOT)}; removed from parley.json (participants, review_pairs, aliases).")
+    print("still to do by hand: its row in CONTEXT R1 (`parley H roles` prints the table), rules or briefs that name it "
+          "(`parley H lint-refs` helps), and archive the session in the app. Its old messages stay in the log.")
+    print(f"commit message: Retire {who}: {note}brief and output moved to archive/retired, removed from parley.json")
+
+
 def copy_ignore(_dir, names):
     return [n for n in names if n in (".lock", ".history", "__pycache__", ".DS_Store")]
 
@@ -1387,7 +1546,9 @@ def cmd_help(me=None, a=None):
         ("log [--since N] [--follow] [--short]", "the raw log (H: --follow to watch live)"),
         ("status", "who is unread / holding the ball / phase progress"),
         ("phase P done [--force]", "close a phase for yourself (checks its exit criteria)"),
-        ("doc put KIND < file", "write output/<ME>/<KIND>.md (old version goes to .history/)"),
+        ("doc put KIND [--file F] [--force] < text", "write output/<ME>/<KIND>.md (old version goes to .history/; lint warnings; handover gets repo heads)"),
+        ("doc patch KIND --section HEADING [--file F]", "replace one section of your deliverable"),
+        ("doc diff KIND [--who ID]", "diff against the previous version in .history/"),
         ("doc get KIND [--who ID]", "read a deliverable"),
         ("code add CODE \"meaning\" | code list", "register / list emergent codes in GLOSSARY.md"),
         ("glossary [SECTION]", "print GLOSSARY.md, or the sections whose title matches"),
@@ -1401,6 +1562,8 @@ def cmd_help(me=None, a=None):
         ("settings ROLE", "print the .claude/settings.local.json snippet for that role's start folder"),
         ("session [ROLE --id local_... --model M --state S]", "record / list which harness session plays each role (state: starting|running|idle|archived)"),
         ("whoami", "your role, part and the facilitator's session id"),
+        ("handover ROLE", "print the prompt that asks a role for its handover"),
+        ("retire ROLE [--remove] [--no-handover]", "check the handover, mark the session archived, print the commit message; --remove drops the role"),
         ("kickoff ROLE [--fresh] [--task TEXT]", "print the first prompt; --fresh adds the stop-and-wait paragraph, --task overrides the stored task"),
         ("doctor", "report drift between workspace templates and the scaffold, and stale tasks"),
         ("archive LABEL", "snapshot documents, bus and output to archive/LABEL before consolidating"),
@@ -1478,9 +1641,12 @@ def main():
     p.add_argument("--force", action="store_true")
 
     p = sp.add_parser("doc")
-    p.add_argument("action", choices=["put", "get"])
+    p.add_argument("action", choices=["put", "get", "diff", "patch"])
     p.add_argument("kind")
     p.add_argument("--who")
+    p.add_argument("--file", help="put/patch: read the text from a file instead of stdin")
+    p.add_argument("--section", help="patch: the heading whose section stdin/--file replaces")
+    p.add_argument("--force", action="store_true", help="put/patch: skip the lint")
 
     p = sp.add_parser("code")
     p.add_argument("action", choices=["add", "list"])
@@ -1517,6 +1683,13 @@ def main():
     p.add_argument("--model")
     p.add_argument("--state")
     sp.add_parser("whoami")
+    p = sp.add_parser("handover")
+    p.add_argument("role")
+    p = sp.add_parser("retire")
+    p.add_argument("role")
+    p.add_argument("--remove", action="store_true", help="also move brief and output to archive/retired and drop the role from parley.json")
+    p.add_argument("--no-handover", action="store_true")
+    p.add_argument("--force", action="store_true")
     p = sp.add_parser("archive")
     p.add_argument("label")
     p = sp.add_parser("role")
@@ -1539,7 +1712,7 @@ def main():
         "post": cmd_post, "measure": cmd_measure, "inbox": cmd_inbox, "wait": cmd_wait, "threads": cmd_threads,
         "thread": cmd_thread, "log": cmd_log, "status": cmd_status, "phase": cmd_phase,
         "doc": cmd_doc, "code": cmd_code, "brief": cmd_brief, "compile": cmd_compile, "summary": cmd_summary,
-        "roles": cmd_roles, "session": cmd_session, "doctor": cmd_doctor, "whoami": cmd_whoami, "settings": cmd_settings, "kickoff": cmd_kickoff, "archive": cmd_archive,
+        "roles": cmd_roles, "session": cmd_session, "handover": cmd_handover, "retire": cmd_retire, "doctor": cmd_doctor, "whoami": cmd_whoami, "settings": cmd_settings, "kickoff": cmd_kickoff, "archive": cmd_archive,
         "role": cmd_role, "reset": cmd_reset, "round": cmd_round, "help": lambda me, a: cmd_help(),
         "glossary": cmd_glossary, "tool": cmd_tool, "template": cmd_template,
         "ledger": cmd_ledger, "close": cmd_close,
