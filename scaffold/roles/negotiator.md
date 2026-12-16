@@ -25,7 +25,9 @@ Read your sources and nothing that belongs to another role (CONTEXT R2). Change 
 
 ## Rules that apply
 
-All of `CONTEXT.md`; the ones you will use most are R2, R3, R5, R6, R7, R9, R10, R11, R12.
+{{rules}}
+
+All of `CONTEXT.md` binds you; these are the ones to keep in mind.
 
 ## Now
 

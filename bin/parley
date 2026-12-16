@@ -71,7 +71,7 @@ DEFAULT_READ_ONLY_DENY = [
 KINDS = ("negotiator", "witness", "implementer", "reviewer", "observer")
 
 # paths, set by setup()
-ROOT = BUS = MSGS = LOCKF = CURS = PHASES = OUT = LEDGER = GLOSS = CFG = SESS = PROTO = CONTEXT = REG = None
+ROOT = BUS = MSGS = LOCKF = CURS = PHASES = OUT = LEDGER = GLOSS = CFG = SESS = PROTO = CONTEXT = REG = RULES = None
 
 
 def find_root():
@@ -91,7 +91,7 @@ def bin_path():
 
 
 def setup(root):
-    global ROOT, BUS, MSGS, LOCKF, CURS, PHASES, OUT, LEDGER, GLOSS, CFG, SESS, PROTO, CONTEXT, REG
+    global ROOT, BUS, MSGS, LOCKF, CURS, PHASES, OUT, LEDGER, GLOSS, CFG, SESS, PROTO, CONTEXT, REG, RULES
     ROOT = root
     BUS = ROOT / "bus"
     MSGS = BUS / "messages.jsonl"
@@ -106,6 +106,7 @@ def setup(root):
     PROTO = ROOT / "PROTOCOL.md"
     CONTEXT = ROOT / "CONTEXT.md"
     REG = BUS / "sessions.json"
+    RULES = ROOT / "rules.json"
 
 
 # ---------------------------------------------------------------- helpers
@@ -250,6 +251,278 @@ def for_me(m, me):
 
 def tnum(t):
     return int(t["id"][1:])
+
+
+# ---------------------------------------------------------------- rules as data
+RULES_BEGIN, RULES_END = "<!-- RULES:BEGIN -->", "<!-- RULES:END -->"
+RULE_HEAD = re.compile(r"^\*\*R(\d+)(?:\.\s*(.*?)\*\*|:\*\*)(.*)$")
+SKELETON_APPLIES = {"R8": ["witness", "negotiator", "reviewer"], "R9": ["witness", "negotiator", "reviewer"],
+                    "R10": ["negotiator", "implementer", "reviewer"]}
+
+
+def rules_db():
+    return json.loads(RULES.read_text()) if RULES.exists() else None
+
+
+def save_rules(db):
+    RULES.write_text(json.dumps(db, indent=1, ensure_ascii=False) + "\n")
+
+
+def rule_num(r):
+    return int(r["id"][1:])
+
+
+def rules_for(who):
+    """Active rules that bind a role: applies_to is 'all' or lists the role id or its kind."""
+    db = rules_db()
+    if not db:
+        return None
+    kind = parts().get(who, {}).get("kind")
+    out = []
+    for r in sorted(db["rules"], key=rule_num):
+        a = r.get("applies_to", "all")
+        if r["status"] == "active" and (a == "all" or who in a or kind in a):
+            out.append(r)
+    return out
+
+
+def rules_list_text(who):
+    rs = rules_for(who)
+    if rs is None:
+        return "All of `CONTEXT.md`."
+    return "\n".join(f"- {r['id']}: {re.sub(r'[.:]+$', '', r['title'].strip())}" for r in rs)
+
+
+def render_rule(r):
+    if r["status"] == "active":
+        return f"**{r['id']}. {r['title']}**{r['text']}"
+    return f"**{r['id']}:**{r.get('stub') or ' dropped.'}"
+
+
+def render_context(db):
+    parts_ = []
+    for sec in db["sections"]:
+        block = [sec["heading"], ""]
+        if sec.get("intro", "").strip():
+            block += [sec["intro"].strip("\n"), ""]
+        for r in sorted((x for x in db["rules"] if x.get("section") == sec["heading"]), key=rule_num):
+            block += [render_rule(r).rstrip(), ""]
+        parts_.append("\n".join(block).rstrip("\n"))
+    body = "\n\n".join(parts_)
+    txt = CONTEXT.read_text()
+    if RULES_BEGIN not in txt:
+        die("CONTEXT.md has no RULES:BEGIN/END markers; run `parley H rule import` first")
+    new = re.sub(re.escape(RULES_BEGIN) + ".*?" + re.escape(RULES_END),
+                 lambda _m: f"{RULES_BEGIN}\n<!-- generated from rules.json by `parley H rule render`; edit with `parley H rule ...` -->\n\n{body}\n\n{RULES_END}",
+                 txt, flags=re.S)
+    CONTEXT.write_text(new)
+
+
+def rule_import(quiet=False):
+    """Turn a hand-written CONTEXT.md into rules.json plus a generated rules region (the original goes to archive/)."""
+    if RULES.exists():
+        die("rules.json exists already; edit rules with `parley H rule add|drop|supersede`")
+    lines = CONTEXT.read_text().split("\n")
+    first = next((i for i, ln in enumerate(lines) if RULE_HEAD.match(ln)), None)
+    if first is None:
+        die("no rules like `**R1. Title.** text` found in CONTEXT.md")
+    start = first
+    while start > 0 and not lines[start].startswith("## "):
+        start -= 1
+    if not lines[start].startswith("## "):
+        start = first
+    last = max(i for i, ln in enumerate(lines) if RULE_HEAD.match(ln))
+    end = next((i for i in range(last + 1, len(lines)) if re.match(r"## (Retired rules|Check with H)", lines[i])), len(lines))
+    sections, rules, cur, sec = [], [], None, None
+    for ln in lines[start:end]:
+        if ln.startswith("## "):
+            sec = {"heading": ln, "intro": ""}
+            sections.append(sec)
+            cur = None
+            continue
+        m = RULE_HEAD.match(ln)
+        if m:
+            if sec is None:
+                sec = {"heading": "## Rules", "intro": ""}
+                sections.append(sec)
+            num, title, rest = m.groups()
+            cur = {"id": f"R{num}", "status": "active" if title is not None else "dropped", "section": sec["heading"],
+                   "applies_to": SKELETON_APPLIES.get(f"R{num}", "all"), "text": "", "title": title or ""}
+            if title is None:
+                cur["stub"] = rest
+            else:
+                cur["text"] = rest
+            rules.append(cur)
+        elif cur is not None:
+            cur["text" if cur["status"] == "active" else "stub"] += "\n" + ln
+        elif sec is not None:
+            sec["intro"] += ln + "\n"
+    for r in rules:
+        for k in ("text", "stub"):
+            if k in r:
+                r[k] = r[k].rstrip("\n")
+        r.setdefault("date", None)
+        r.setdefault("by", None)
+    db = {"version": 1, "sections": sections, "rules": rules}
+    arch = ROOT / "archive"
+    arch.mkdir(exist_ok=True)
+    shutil.copy(CONTEXT, arch / f"CONTEXT.before-rules-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md")
+    head, tail = "\n".join(lines[:start]).rstrip("\n"), "\n".join(lines[end:])
+    CONTEXT.write_text(f"{head}\n\n{RULES_BEGIN}\n{RULES_END}\n" + (f"\n{tail}" if tail.strip() else ""))
+    save_rules(db)
+    render_context(db)
+    if not quiet:
+        print(f"imported {len(rules)} rules ({sum(r['status'] != 'active' for r in rules)} dropped) into rules.json; "
+              "CONTEXT.md now has a generated region; the old file is in archive/")
+
+
+def cmd_rule(me, a):
+    if a.action in ("list", "show"):
+        db = rules_db()
+        if not db:
+            die("no rules.json; `parley H rule import` turns CONTEXT.md into rules as data")
+        if a.action == "show":
+            r = next((x for x in db["rules"] if x["id"] == (a.id or "").upper()), None)
+            if not r:
+                die(f"no rule {a.id}")
+            print(json.dumps(r, indent=1, ensure_ascii=False))
+            return
+        who = rid(a.role) if a.role else None
+        for r in sorted(db["rules"], key=rule_num):
+            if who and r not in (rules_for(who) or []):
+                continue
+            ap = r.get("applies_to", "all")
+            print(f"{r['id']:<5}{r['status']:<11}{(ap if ap == 'all' else ','.join(ap)):<22}{r['title'] or r.get('stub', '').strip()[:60]}")
+        return
+    if me != "H":
+        die("only H (or the facilitator, acting as H) may change rules")
+    if a.action == "import":
+        rule_import()
+        return
+    db = rules_db()
+    if not db:
+        die("no rules.json; run `parley H rule import` first")
+    if a.action == "render":
+        render_context(db)
+        print("regenerated the rules region of CONTEXT.md")
+        return
+    by_id = {r["id"]: r for r in db["rules"]}
+    rid_ = (a.id or "").upper()
+
+    def new_rule(title, text, applies, section):
+        n = max((rule_num(r) for r in db["rules"]), default=0) + 1
+        sec = section or db["sections"][-1]["heading"]
+        if sec not in [x["heading"] for x in db["sections"]]:
+            sec = "## " + sec.lstrip("# ")
+            if sec not in [x["heading"] for x in db["sections"]]:
+                db["sections"].append({"heading": sec, "intro": ""})
+        t = (text or "").strip()
+        if t in ("", "-"):
+            t = sys.stdin.read().strip()
+        if not t:
+            die("a rule needs text (argument or stdin)")
+        r = {"id": f"R{n}", "status": "active", "section": sec, "applies_to": applies, "title": title.strip(),
+             "text": " " + t, "date": now()[:10], "by": me}
+        if not r["title"].endswith((".", ":")):
+            r["title"] += "."
+        db["rules"].append(r)
+        return r
+
+    def applies_arg(v):
+        if not v or v == "all":
+            return "all"
+        return [x.strip() for x in v.split(",") if x.strip()]
+
+    if a.action == "add":
+        if not a.title:
+            die("rule add needs --title")
+        r = new_rule(a.title, a.text, applies_arg(a.applies), a.section)
+        msg = f"added {r['id']}"
+    elif a.action in ("drop", "supersede"):
+        r0 = by_id.get(rid_)
+        if not r0 or r0["status"] != "active":
+            die(f"{rid_} is not an active rule")
+        if a.action == "drop":
+            r0.update(status="dropped", stub=" dropped" + (f": {a.stub}" if a.stub else "."), dropped=now()[:10])
+            msg = f"{rid_} dropped; its stub stays so older files that cite it still resolve"
+        else:
+            r = new_rule(a.title or r0["title"], a.text, applies_arg(a.applies) if a.applies else r0.get("applies_to", "all"),
+                         a.section or r0.get("section"))
+            r0.update(status="superseded", superseded_by=r["id"], stub=f" superseded by {r['id']}.", dropped=now()[:10])
+            msg = f"{rid_} superseded by {r['id']}"
+    elif a.action == "applies":
+        if rid_ not in by_id:
+            die(f"no rule {rid_}")
+        by_id[rid_]["applies_to"] = applies_arg(a.applies)
+        msg = f"{rid_} applies to {a.applies or 'all'}"
+    save_rules(db)
+    render_context(db)
+    print(msg + "; CONTEXT.md regenerated. Briefs pick the list up with `parley H role brief <id>`; `parley H lint-refs` checks citations.")
+
+
+def known_rules():
+    """id -> (status, has_stub), from rules.json or from CONTEXT.md."""
+    db = rules_db()
+    out = {}
+    if db:
+        for r in db["rules"]:
+            out[r["id"]] = (r["status"], bool(r.get("stub")))
+    elif CONTEXT.exists():
+        for ln in CONTEXT.read_text().splitlines():
+            m = RULE_HEAD.match(ln)
+            if m:
+                out[f"R{m.group(1)}"] = ("active", True) if m.group(2) is not None else ("dropped", bool(m.group(3).strip()))
+    if CONTEXT.exists():  # old ids that resolve through the "Retired rules" map
+        m = re.search(r"(?ms)^## Retired rules(.*?)(?=^## |\Z)", CONTEXT.read_text())
+        for oid in re.findall(r"(?m)^\|\s*([RG]\d+)\s*\|", m.group(1) if m else ""):
+            out.setdefault(oid, ("retired", True))
+    return out
+
+
+def cmd_lint_refs(me, a):
+    """Check that R/G/T ids cited in the workspace files exist and are not stale (bus/, LEDGER, archive/ are skipped)."""
+    rules = known_rules()
+    th = threads(load())
+    files = [f for f in sorted(ROOT.glob("*.md")) if f.name not in ("LEDGER.md", "README.md")]
+    for sub in ("sessions", "templates", "roles", "output"):
+        files += [f for f in sorted((ROOT / sub).rglob("*.md")) if ".history" not in f.parts and f.name != "FOR-HUMAN-REVIEW.md"]
+    probs = 0
+    for f in files:
+        for n, ln in enumerate(f.read_text().splitlines(), 1):
+            own = RULE_HEAD.match(ln)
+            where = f"{f.relative_to(ROOT)}:{n}"
+            for m in re.finditer(r"(?<![\w:-])([RGT])(\d+)\b", ln):
+                kind, ident = m.group(1), m.group(0)
+                if kind in "RG" and ident in a.ignore:
+                    continue
+                if own and own.group(1) == m.group(2) and kind == "R":
+                    continue
+                if kind == "T":
+                    t = th.get(ident)
+                    if not t:
+                        print(f"{where}: {ident} is not a thread in the log")
+                        probs += 1
+                    elif t["state"] in SETTLED and t["state"] not in ("answered", "info") and re.search(
+                            r"(?i)\b(still open|is open|open:|waiting for|holds the ball|ball is)\b", ln):
+                        print(f"{where}: {ident} is {t['state']} but this line reads as if it were still open")
+                        probs += 1
+                    continue
+                if ident not in rules:
+                    print(f"{where}: {ident} does not exist" + (" (G ids need an entry in the Retired rules map)" if kind == "G" else ""))
+                    probs += 1
+                else:
+                    st, stub = rules[ident]
+                    if st in ("dropped", "superseded") and not stub:
+                        print(f"{where}: {ident} is {st} and has no stub; edit the citation")
+                        probs += 1
+                    elif st == "superseded":
+                        db = rules_db()
+                        nid = next((r.get("superseded_by") for r in db["rules"] if r["id"] == ident), "")
+                        print(f"{where}: {ident} is superseded by {nid}; update the citation")
+                        probs += 1
+    print(f"lint-refs: {probs} problem(s) in {len(files)} files")
+    if probs:
+        sys.exit(1)
 
 
 # ---------------------------------------------------------------- session registry
@@ -969,6 +1242,9 @@ def cmd_brief(me, a):
         print(p.read_text())
     if CONTEXT.exists():
         print(CONTEXT.read_text())
+    if rules_db():
+        print("\nRules that apply to you (" + me + "):")
+        print(rules_list_text(me))
     text = PROTO.read_text() if PROTO.exists() else ""
     m = re.search(r"<!-- CHEATSHEET:BEGIN -->(.*?)<!-- CHEATSHEET:END -->", text, re.S)
     if m:
@@ -1177,7 +1453,7 @@ def fill(text, who, task=None):
     others = "\n".join(f"  {p} ({x.get('kind', '')}): {x.get('name', '')}" for p, x in parts().items() if p not in (who, "H"))
     rep = {"{{role}}": who, "{{kind}}": d.get("kind", ""), "{{name}}": d.get("name", ""), "{{repo}}": repo,
            "{{part}}": d.get("role", ""), "{{task}}": task or d.get("task", "Run `inbox`, handle your turns, then wait."),
-           "{{model}}": d.get("model", ""), "{{others}}": others, "{{bin}}": bin_path(),
+           "{{model}}": d.get("model", ""), "{{rules}}": rules_list_text(who), "{{others}}": others, "{{bin}}": bin_path(),
            "{{root}}": str(ROOT), "{{project}}": cfg().get("project", "")}
     for k, v in rep.items():
         text = text.replace(k, v)
@@ -1214,6 +1490,8 @@ def cmd_kickoff(me, a):
     else:
         text = text.replace("{{fresh_stop}}", "").strip()
     print(text)
+    if rules_db():
+        print("\nRules that apply to you:\n" + rules_list_text(who))
     stale = stale_task_refs(task)
     if stale:
         print(f"parley: warning: the task cites closed threads {', '.join(stale)}; update it or pass --task", file=sys.stderr)
@@ -1515,6 +1793,7 @@ def cmd_init(argv):
     for d in ("bus", "output", "archive"):
         (dest / d).mkdir(exist_ok=True)
     setup(dest)
+    rule_import(quiet=True)
     for who in parts():
         if who != "H":
             write_brief(who)
@@ -1562,6 +1841,8 @@ def cmd_help(me=None, a=None):
         ("settings ROLE", "print the .claude/settings.local.json snippet for that role's start folder"),
         ("session [ROLE --id local_... --model M --state S]", "record / list which harness session plays each role (state: starting|running|idle|archived)"),
         ("whoami", "your role, part and the facilitator's session id"),
+        ("rule list|show|add|drop|supersede|applies|render|import", "rules as data: rules.json generates CONTEXT.md and each brief's rule list"),
+        ("lint-refs [--ignore IDS]", "check R/G/T ids cited in workspace files exist and are current"),
         ("handover ROLE", "print the prompt that asks a role for its handover"),
         ("retire ROLE [--remove] [--no-handover]", "check the handover, mark the session archived, print the commit message; --remove drops the role"),
         ("kickoff ROLE [--fresh] [--task TEXT]", "print the first prompt; --fresh adds the stop-and-wait paragraph, --task overrides the stored task"),
@@ -1683,6 +1964,17 @@ def main():
     p.add_argument("--model")
     p.add_argument("--state")
     sp.add_parser("whoami")
+    p = sp.add_parser("rule")
+    p.add_argument("action", choices=["list", "show", "add", "drop", "supersede", "applies", "render", "import"])
+    p.add_argument("id", nargs="?")
+    p.add_argument("--title")
+    p.add_argument("--text", help="rule text; '-' or omitted reads stdin")
+    p.add_argument("--applies", help="all, or comma-separated role ids / kinds")
+    p.add_argument("--section", help="heading of the CONTEXT section to put the rule in")
+    p.add_argument("--stub", help="drop: why, kept as the stub line")
+    p.add_argument("--role", help="list: only rules that apply to this role")
+    p = sp.add_parser("lint-refs")
+    p.add_argument("--ignore", nargs="*", default=[], help="ids to skip, e.g. G1 G2")
     p = sp.add_parser("handover")
     p.add_argument("role")
     p = sp.add_parser("retire")
@@ -1712,7 +2004,7 @@ def main():
         "post": cmd_post, "measure": cmd_measure, "inbox": cmd_inbox, "wait": cmd_wait, "threads": cmd_threads,
         "thread": cmd_thread, "log": cmd_log, "status": cmd_status, "phase": cmd_phase,
         "doc": cmd_doc, "code": cmd_code, "brief": cmd_brief, "compile": cmd_compile, "summary": cmd_summary,
-        "roles": cmd_roles, "session": cmd_session, "handover": cmd_handover, "retire": cmd_retire, "doctor": cmd_doctor, "whoami": cmd_whoami, "settings": cmd_settings, "kickoff": cmd_kickoff, "archive": cmd_archive,
+        "roles": cmd_roles, "session": cmd_session, "rule": cmd_rule, "lint-refs": cmd_lint_refs, "handover": cmd_handover, "retire": cmd_retire, "doctor": cmd_doctor, "whoami": cmd_whoami, "settings": cmd_settings, "kickoff": cmd_kickoff, "archive": cmd_archive,
         "role": cmd_role, "reset": cmd_reset, "round": cmd_round, "help": lambda me, a: cmd_help(),
         "glossary": cmd_glossary, "tool": cmd_tool, "template": cmd_template,
         "ledger": cmd_ledger, "close": cmd_close,

@@ -22,7 +22,7 @@ Read your sources only. Write: `parley` posts and your handover only. No source,
 
 ## Rules that apply
 
-R2, R3, R5, R6, R8, R9, R11, R12.
+{{rules}}
 
 ## Now
 

@@ -20,7 +20,7 @@ the plan when its owner says it changed.
 
 ## Rules that apply
 
-R3, R4, R6, R7, R10, R11, R12 and the domain rules the plan cites.
+{{rules}}
 
 ## Now
 

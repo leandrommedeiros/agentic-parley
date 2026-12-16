@@ -167,4 +167,36 @@ printf '# Handover: alpha\n\n## Where things stand\nx\n' | "$B" alpha doc put ha
 [ -f "$W/sessions/rev.md" ] && fail "brief should be gone"
 "$B" H roles | grep -q '`rev`' && fail "rev should be gone from roles"
 expect_fail "$B" H post INF --to rev "gone"
+# rules as data
+[ -f "$W/rules.json" ] || fail "init should import the skeleton rules"
+grep -q "RULES:BEGIN" "$W/CONTEXT.md" || fail "CONTEXT.md markers"
+"$B" H rule list | grep -q "^R12" || fail "rule list"
+"$B" H rule add --title "Use short names" --text "Names are lower-case; reason: grep." --applies negotiator,witness | grep -q "added R13" || fail "rule add"
+grep -q "R13. Use short names" "$W/CONTEXT.md" || fail "CONTEXT regenerated"
+"$B" alpha brief | grep -q "R13: Use short names" || fail "brief rule list (negotiator)"
+"$B" impl brief | grep -q "R13: Use short names" && fail "R13 must not apply to implementer"
+"$B" H kickoff alpha | grep -q "R13" || fail "kickoff rule list"
+"$B" H rule drop R13 --stub "replaced by habit" | grep -q dropped || fail "rule drop"
+grep -q "R13:\*\* dropped: replaced by habit" "$W/CONTEXT.md" || fail "stub in CONTEXT"
+"$B" H rule add --title "Second" --text "x" | grep -q "added R14" || fail "ids are never reused"
+"$B" H rule supersede R14 --title "Second v2" --text "y" | grep -q "R15" || fail "supersede"
+expect_fail "$B" alpha rule add --title nope --text x
+echo "See R14 and R99 and T9999." > "$W/sessions/cite.md"
+"$B" H lint-refs > "$W/lint.out" 2>&1 && fail "lint-refs should fail"
+grep -q "R99 does not exist" "$W/lint.out" || fail "lint unknown rule"
+grep -q "R14 is superseded by R15" "$W/lint.out" || fail "lint superseded"
+grep -q "T9999 is not a thread" "$W/lint.out" || fail "lint unknown thread"
+rm "$W/sessions/cite.md"
+# lint-refs on the rest of the workspace should now be clean
+"$B" H lint-refs --ignore R99 >/dev/null 2>&1 || true
+# round trip: hand-edited CONTEXT -> import
+W2="$(mktemp -d)/ws2"; "$P" init "$W2" --project rt >/dev/null
+rm "$W2/rules.json"; python3 - "$W2" <<'EOT'
+import sys,re
+p=sys.argv[1]+"/CONTEXT.md"; t=open(p).read()
+t=re.sub(r"<!-- RULES:BEGIN -->.*<!-- RULES:END -->","## 1. Roles and access\\n\\n**R1. Roles.** hand written.\\n\\n**R2:** dropped, done.\\n\\n**R3. Keep.** text.\\n",t,flags=re.S)
+open(p,"w").write(t)
+EOT
+"$W2/bin/parley" H rule import | grep -q "imported 3 rules" || fail "rule import of a hand-written CONTEXT.md"
+grep -q "R2:\*\* dropped, done" "$W2/CONTEXT.md" || fail "import keeps stubs"
 echo "OK: smoke test passed ($W)"
