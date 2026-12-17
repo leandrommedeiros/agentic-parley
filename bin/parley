@@ -1346,10 +1346,17 @@ def cmd_compile(me, a):
     write_ledger(msgs)
     th = threads(msgs)
     byid = {m["id"]: m for m in msgs}
+    dest = OUT / "FOR-HUMAN-REVIEW.md"
+    # The facilitator's hand-written list of what only H can do or decide lives between these markers and survives a recompile.
+    keep = ""
+    if dest.exists():
+        kept = re.search(r"<!-- facilitator:start -->.*?<!-- facilitator:end -->", dest.read_text(), re.S)
+        keep = kept.group(0) if kept else ""
     out = ["# Unresolved items, for human review", "",
            f"Compiled {now()} by `parley {me} compile`. Sources: threads still open in the bus, each negotiator's",
            "`disputes.md`, and the cross-reviews. Rule on a thread with",
-           "`parley H post RUL -t <T> \"<ruling>\"`.", ""]
+           "`parley H post RUL -t <T> \"<ruling>\"`.", "",
+           keep or "<!-- facilitator:start -->\n## 0. Waiting for H (facilitator's list)\n\nNothing yet.\n<!-- facilitator:end -->", ""]
     disp = [t for t in th.values() if t["state"] in ("disputed", "open", "countered", "rejected", "asked")]
     out += [f"## 1. Threads still not closed in the bus ({len(disp)})", ""]
     if not disp:
@@ -1376,7 +1383,6 @@ def cmd_compile(me, a):
         if p not in negotiators() and f.exists():
             out += [f"## {n}. Draft plan by {p} ({d.get('name', '')}), not final", "", f.read_text().strip(), ""]
             n += 1
-    dest = OUT / "FOR-HUMAN-REVIEW.md"
     OUT.mkdir(exist_ok=True)
     dest.write_text("\n".join(out))
     print(f"wrote {dest}")
