@@ -115,7 +115,12 @@ A handover is a role's note to its own replacement. The rules:
 ### Archiving finished sessions
 
 A session that has finished its work, written its handover, or been replaced is archived so the sidebar and the usage stay
-small. Two cases: when the app offers auto-archiving of finished sessions, leave it on for role sessions (their state is in files,
+small. "Finished" for an implementer means its plan has landed (the pull request is merged, or the documentation published),
+never that a turn ended or a PR was opened: while the branch is open (review comments, CI, H's extra requests) the same
+implementer keeps it, and additions go on that branch, folded or ordered before the release bumps. Versions already merged and
+published are immutable, so later changes are a new plan: a new branch, new bumps and, by the rule above, a fresh implementer.
+Other reasons to archive an implementer: it is replaced for a new plan or code base after a merge, or its context is past about
+half the window and H asked for a handover. Two cases: when the app offers auto-archiving of finished sessions, leave it on for role sessions (their state is in files,
 not in the conversation); otherwise the facilitator archives by hand as soon as the step above is done, and may need a second
 call if the first reports the session busy. Either way, record it: `$P H session <role> --state archived` (done by `retire`).
 Never archive a session that still holds the ball on an open thread: close or hand over the thread first.
