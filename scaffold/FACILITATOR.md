@@ -68,7 +68,12 @@ When a round (or a long stretch) ends and the start-up context has grown:
    constrains next steps. Close dead threads with `close T<n> "reason"` (`threads --stale 3` finds them).
 4. Cut each brief to role, may-read/change, talks-to, rules-that-apply (generated: `role brief <id>`). Cut plans to what is not
    done yet. Run `{{bin}} H lint-refs` and `{{bin}} H doctor`.
-5. Make the next round's first task "check the reduced context is enough".
+5. **Compile `output/WAITING-FOR-H.md`** (the root of `output/`, never inside a role's folder): the one list of what only H can
+   decide or do (decisions, approvals, tokens, pushes, merges, tasks nobody may start without H), each item with its source
+   thread or plan, what H must do, and what is blocked until then. The facilitator owns it: rebuild it from the roles' plans
+   and the bus at the end of every round, and **clean it up** whenever H settles an item (delete it; do not keep a done list).
+   Roles keep their own "open" notes in their plans but never maintain this file.
+6. Make the next round's first task "check the reduced context is enough".
 
 ## Where things stand ({{date}})
 

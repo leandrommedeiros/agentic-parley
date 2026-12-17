@@ -71,6 +71,13 @@ wrote the plan (the negotiator who owns `implementation-plan.md`) to pull the la
 not "committed" or "pull request opened": a plan whose branch is still open stays as it is. If the plan's creator is
 archived, start a fresh one with its handover for this one task. The implementer is archived at the same time (see above).
 
+### Waiting for H: one list at the end of a round
+
+At the end of every round the facilitator compiles `output/WAITING-FOR-H.md` in the **root of `output/`**, not in any role's
+folder: everything only H can decide or do (decisions, approvals, tokens, pushes, merges, work nobody may start without H),
+each with its source (plan section or thread), the action H must take and what it blocks. It is built from the roles' plans and
+the bus, and the facilitator removes an item as soon as H settles it. Roles never edit it.
+
 ## 3. Watch and steer
 
 - Watch: `$P H log --follow --short` in a terminal, `$P H status` (who is behind, who holds balls, FROZEN?), or `LEDGER.md`.
